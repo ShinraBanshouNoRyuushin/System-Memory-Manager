@@ -196,6 +196,7 @@ struct NtApiTable {
 
 static std::atomic<bool> g_cleaner_shutdown{false};
 static std::atomic<uint64_t> g_last_heavy_disk_flush_ms{0};
+static std::atomic<uint64_t> g_last_mod_flush_ms{0};
 
 NtApiTable& GetNtApi() {
     static NtApiTable tbl;
@@ -1987,19 +1988,27 @@ CleanReport CleanMemory(uint32_t mask, const std::wstring& source,
                         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
                         Sleep(100);
 
-                        // Anti-Thrash Cooldown Guard (#12 / #34): 30s heavy disk-flush cooldown prevents storage/filter storms under repeated cleans
+                        // Anti-Thrash Cooldown Guard (#12 / #34 / #42):
+                        // - 30s heavy disk-flush cooldown applies strictly to RegistryReconciliation + VolFlush storms (#34)
+                        // - Decoupled lightweight 1.5s debounce for MemoryFlushModifiedList (#42) so back-to-back Fast-SubSecond cleans never strand 0.5-2.4 GiB in ModPF
                         uint64_t nowMs = GetTickCount64();
                         uint64_t lastDiskMs = g_last_heavy_disk_flush_ms.load(std::memory_order_relaxed);
                         bool allowDiskFlush = (lastDiskMs == 0 || (nowMs - lastDiskMs) >= 30000ULL);
                         if (allowDiskFlush) {
                             g_last_heavy_disk_flush_ms.store(nowMs, std::memory_order_relaxed);
                         } else {
-                            LogEvent(LogLevel::TRACE, L"BG_DRAIN", L"Anti-Thrash cooldown active (<30s since last disk flush) — skipped redundant Registry/VolFlush/Modified storm.");
+                            LogEvent(LogLevel::TRACE, L"BG_DRAIN", L"Anti-Thrash cooldown active (<30s since last heavy disk flush) — skipped redundant Registry/VolFlush storm (ModifiedPageList decoupled).");
+                        }
+                        uint64_t lastModMs = g_last_mod_flush_ms.load(std::memory_order_relaxed);
+                        bool allowModFlush = (lastModMs == 0 || (nowMs - lastModMs) >= 1500ULL);
+                        if (allowModFlush) {
+                            g_last_mod_flush_ms.store(nowMs, std::memory_order_relaxed);
                         }
 
-                        // v9.5.0 Parallel BG_DRAIN (#38): Run CombinePhysicalMemory (0x020), ModifiedPageList (0x010),
+                        // v9.5.1 Parallel BG_DRAIN (#38 / #42): Run CombinePhysicalMemory (0x020), ModifiedPageList (0x010),
                         // RegistryReconciliation (0x040), and VolFlush (0x080) CONCURRENTLY instead of serially chaining 22+ seconds!
                         std::thread thComb, thMod, thReg, thVol;
+                        bool ranModFlush = false;
                         if ((m & REDUCT_COMBINE_MEMORY_LISTS) && ntBg.NtSetSystemInformation && !g_cleaner_shutdown.load(std::memory_order_relaxed)) {
                             bgNotify(9, 1);
                             thComb = std::thread([&]() {
@@ -2018,7 +2027,8 @@ CleanReport CleanMemory(uint32_t mask, const std::wstring& source,
                         }
                         if ((m & REDUCT_MODIFIED_LIST) && ntBg.NtSetSystemInformation && !g_cleaner_shutdown.load(std::memory_order_relaxed)) {
                             bgNotify(8, 1);
-                            if (allowDiskFlush) {
+                            if (allowModFlush) {
+                                ranModFlush = true;
                                 thMod = std::thread([&]() {
                                     try {
                                         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
@@ -2030,6 +2040,11 @@ CleanReport CleanMemory(uint32_t mask, const std::wstring& source,
                                         if (m & REDUCT_COMPRESSION_STORE) {
                                             int cp = 0; SIZE_T cpages = 0; DWORD cpid = 0; NTSTATUS_T cst = 0;
                                             TrimCompressionStoreQuick(L"BG_DRAIN", 1, 90.0, cp, cpages, cpid, cst);
+                                            if (cpages > 0 && !g_cleaner_shutdown.load(std::memory_order_relaxed)) {
+                                                ULONG c3b = MemoryFlushModifiedList;
+                                                NTSTATUS_T st3b = ntBg.NtSetSystemInformation(SystemMemoryListInformation, &c3b, sizeof(c3b));
+                                                LogEvent(LogLevel::TRACE, L"BG_DRAIN", L"[Post-Compress Pass] MemoryFlushModifiedList NTSTATUS=" + FormatHexStatus(st3b));
+                                            }
                                         }
                                         bgNotify(8, 2, ElapsedMs(tMod0));
                                     } catch (...) {}
@@ -2075,10 +2090,11 @@ CleanReport CleanMemory(uint32_t mask, const std::wstring& source,
                         if (thReg.joinable())  thReg.join();
                         if (thVol.joinable())  thVol.join();
 
-                        // Final residual Standby mop-up
-                        if (allowDiskFlush && (m & REDUCT_STANDBY_LIST) && ntBg.NtSetSystemInformation && !g_cleaner_shutdown.load(std::memory_order_relaxed)) {
+                        // Final residual Standby mop-up (#42): always purge Standby pages freshly materialized by ModifiedPageList or VolFlush
+                        if ((ranModFlush || allowDiskFlush) && (m & REDUCT_STANDBY_LIST) && ntBg.NtSetSystemInformation && !g_cleaner_shutdown.load(std::memory_order_relaxed)) {
                             ULONG c4 = MemoryPurgeStandbyList;
-                            ntBg.NtSetSystemInformation(SystemMemoryListInformation, &c4, sizeof(c4));
+                            NTSTATUS_T st4 = ntBg.NtSetSystemInformation(SystemMemoryListInformation, &c4, sizeof(c4));
+                            LogEvent(LogLevel::TRACE, L"BG_DRAIN", L"[Post-Flush Mop-Up] MemoryPurgeStandbyList NTSTATUS=" + FormatHexStatus(st4));
                         }
 
                         MemoryStats postBg = QueryMemoryStats();

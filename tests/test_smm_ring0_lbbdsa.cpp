@@ -722,6 +722,24 @@ int wmain() {
               ", Findings=" + std::to_string(diag40.findings.size()));
     }
 
+    // 41. Issue #42 Verification: Decoupled BG_DRAIN MemoryFlushModifiedList + Post-Flush Standby Mop-Up Under 30s VolFlush Cooldown
+    {
+        Sleep(1800); // Expire 1.5s ModPF debounce while 30s VolFlush/Registry Anti-Thrash cooldown remains active
+        auto t42_0 = std::chrono::steady_clock::now();
+        CleanReport rep42 = CleanMemory(REDUCT_MASK_ALL, L"CI-DecoupledModPF-42", exclList, true, false);
+        double ms42 = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t42_0).count();
+        for (int w = 0; w < 40 && IsBgDrainActive(); ++w) Sleep(100);
+        Sleep(200);
+        std::wstring tail42 = ReadLogTail(8192);
+        bool hasModFlush = tail42.find(L"[Parallel Pass] MemoryFlushModifiedList NTSTATUS=") != std::wstring::npos;
+        bool hasStandbyMop = tail42.find(L"[Post-Flush Mop-Up] MemoryPurgeStandbyList NTSTATUS=") != std::wstring::npos;
+        bool hasAntiThrash = tail42.find(L"ModifiedPageList decoupled") != std::wstring::npos;
+        Check("41. Issue #42 Decoupled BG_DRAIN ModPF Flush + Post-Flush Standby Mop-Up Under 30s VolFlush Cooldown",
+              ms42 < 1000.0 && !rep42.regions.empty() && hasModFlush && hasStandbyMop && hasAntiThrash,
+              "FgElapsed=" + std::to_string(static_cast<int>(ms42)) + " ms, ModFlush=" + (hasModFlush ? "YES" : "NO") +
+              ", PostStandbyMop=" + (hasStandbyMop ? "YES" : "NO") + ", AntiThrashDecoupled=" + (hasAntiThrash ? "YES" : "NO"));
+    }
+
     RequestCleanerShutdown();
     // Clean teardown
     if (piMon.hProcess) { TerminateProcess(piMon.hProcess, 0); WaitForSingleObject(piMon.hProcess, 2000); CloseHandle(piMon.hProcess); CloseHandle(piMon.hThread); }
