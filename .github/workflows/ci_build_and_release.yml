@@ -71,7 +71,7 @@ jobs:
           # 1. Build main application with strict pedantic warnings (0 warnings allowed)
           g++ -O2 -std=c++23 -Wall -Wextra -Wshadow -Wformat=2 -Wunused -Wno-cast-function-type `
             -DUNICODE -D_UNICODE -D_WIN32_WINNT=0x0A00 `
-            src\main_gui.cpp src\ntapi_cleaner.cpp src\authority.cpp src\config.cpp src\telemetry_hw.cpp res\app.res `
+            src\main_gui.cpp src\ntapi_cleaner.cpp src\authority.cpp src\config.cpp src\telemetry_hw.cpp src\resource_cage.cpp res\app.res `
             -o SystemMemoryManager.exe `
             -municode -mwindows -static -static-libgcc -static-libstdc++ `
             -lcomctl32 -lgdi32 -luser32 -lshell32 -ladvapi32 -lpsapi -luxtheme -ldxgi -liphlpapi -ldwmapi -lpdh -lole32 -lmsimg32 -lgdiplus -lversion
@@ -82,7 +82,7 @@ jobs:
           # 3. Build native Windows Ring-0 NTAPI LBBDSA test harness
           g++ -O2 -std=c++23 -Wall -Wextra -Wno-cast-function-type `
             -DUNICODE -D_UNICODE -D_WIN32_WINNT=0x0A00 `
-            tests\test_smm_ring0_lbbdsa.cpp src\ntapi_cleaner.cpp src\authority.cpp src\config.cpp src\telemetry_hw.cpp `
+            tests\test_smm_ring0_lbbdsa.cpp src\ntapi_cleaner.cpp src\authority.cpp src\config.cpp src\telemetry_hw.cpp src\resource_cage.cpp `
             -o test_smm_ring0_lbbdsa.exe `
             -municode -static -static-libgcc -static-libstdc++ `
             -ladvapi32 -lpsapi -ldxgi -liphlpapi -lpdh -lole32 -lversion -luser32

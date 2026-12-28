@@ -1,5 +1,6 @@
 #include "../src/authority.h"
 #include "../src/config.h"
+#include "../src/resource_cage.h"
 #include "../src/ntapi_cleaner.h"
 #include "../src/telemetry_hw.h"
 
@@ -740,6 +741,90 @@ int wmain() {
               ", PostStandbyMop=" + (hasStandbyMop ? "YES" : "NO") + ", AntiThrashDecoupled=" + (hasAntiThrash ? "YES" : "NO"));
     }
 
+    // 42. Issue #43 Verification: OS Critical Shield Manifest + Parent-Child Exclusion Inheritance & Explorer Boundary
+    {
+        const auto& manifest = GetCriticalOsUncagedManifest();
+        bool hasCore = manifest.size() >= 30 &&
+                       IsCriticalOsUncagedProcess(4, L"System") &&
+                       IsCriticalOsUncagedProcess(100, L"dwm.exe") &&
+                       IsCriticalOsUncagedProcess(101, L"audiodg.exe") &&
+                       IsCriticalOsUncagedProcess(102, L"csrss.exe") &&
+                       IsCriticalOsUncagedProcess(103, L"explorer.exe") &&
+                       IsCriticalOsUncagedProcess(104, L"SystemMemoryManager.exe") &&
+                       !IsCriticalOsUncagedProcess(105, L"chrome.exe");
+        ResourceCageProfile gp = MakeDefaultGamingCageProfile();
+        gp.excluded_procs = L"Client-Win64-Shipping.exe"; // Only game excluded; vgtray.exe NOT excluded yet
+        gp.inherit_global_exclusions = false;
+        std::vector<CageProcNode> tree = {
+            { 1000, 4,    L"explorer.exe",              50000000ULL, CageRole::CAGED },
+            { 2000, 1000, L"chrome.exe",               400000000ULL, CageRole::CAGED }, // Child of explorer -> MUST stay CAGED
+            { 3000, 1000, L"Client-Win64-Shipping.exe", 500000000ULL, CageRole::CAGED }, // Excluded root
+            { 3001, 3000, L"GameAntiCheatChild.exe",    60000000ULL, CageRole::CAGED }, // Child of game -> MUST inherit
+            { 3002, 3001, L"GameWebViewGrandchild.exe", 40000000ULL, CageRole::CAGED }, // Grandchild -> MUST inherit
+            { 4000, 1000, L"vgtray.exe",                30000000ULL, CageRole::CAGED }, // Discrete external -> CAGED until listed
+        };
+        ClassifyProcessesForCage(tree, gp, {});
+        bool treeOk = (tree[0].role == CageRole::OS_CRITICAL) &&
+                      (tree[1].role == CageRole::CAGED) &&
+                      (tree[2].role == CageRole::EXCLUDED_DIRECT) &&
+                      (tree[3].role == CageRole::EXCLUDED_INHERITED) &&
+                      (tree[4].role == CageRole::EXCLUDED_INHERITED) &&
+                      (tree[5].role == CageRole::CAGED);
+        gp.excluded_procs = L"Client-Win64-Shipping.exe;vgtray.exe";
+        ClassifyProcessesForCage(tree, gp, {});
+        bool manualOk = (tree[5].role == CageRole::EXCLUDED_DIRECT);
+        Check("42. Issue #43 OS Critical Shield Manifest + Parent-Child Exclusion Inheritance & Explorer Boundary",
+              hasCore && treeOk && manualOk,
+              "ManifestCount=" + std::to_string(manifest.size()) +
+              ", TreeInheritOK=" + (treeOk ? "YES" : "NO") + ", ManualDiscreteOK=" + (manualOk ? "YES" : "NO"));
+    }
+
+    // 43. Issue #43 Verification: Live Windows Kernel Resource Cage (Job Object 10% CPU Hard Cap + RAM Barrier + Clean Release)
+    {
+        ResourceCageProfile gp = MakeDefaultGamingCageProfile();
+        gp.cpu_hard_cap_pct = 10;
+        gp.ram_hard_cap_mb  = 5120;
+        gp.excluded_procs   = L"smm_memhog.exe";
+        gp.inherit_global_exclusions = true;
+        bool actOk = ActivateResourceCage(gp, exclList, false);
+        ResourceCageStatus stOn = GetResourceCageStatus();
+        DeactivateResourceCage();
+        ResourceCageStatus stOff = GetResourceCageStatus();
+        bool liveOk = actOk && stOn.active && stOn.verified_job_cpu_rate == 1000 &&
+                      stOn.os_critical_count >= 5 && stOn.caged_count > 0 && !stOff.active;
+        Check("43. Issue #43 Live Kernel Resource Cage (Job Object 10% CPU Hard Cap + RAM Cap + Clean Release)",
+              liveOk,
+              "VerifiedJobCpuRate=" + std::to_string(stOn.verified_job_cpu_rate) +
+              ", Caged=" + std::to_string(stOn.caged_count) +
+              ", ExclDir=" + std::to_string(stOn.excluded_direct_count) +
+              ", OSCrit=" + std::to_string(stOn.os_critical_count) +
+              ", Released=" + (!stOff.active ? "YES" : "NO"));
+    }
+
+    // 44. Issue #43 Verification: Resource Cage Profile config.ini Round-Trip Persistence
+    {
+        AppConfig c44 = LoadAppConfig();
+        ResourceCageProfile p44 = MakeDefaultGamingCageProfile();
+        p44.name = L"Gaming Profile";
+        p44.ram_hard_cap_mb = 5120;
+        p44.cpu_hard_cap_pct = 10;
+        p44.auto_trigger = true;
+        c44.cage_profiles = { p44 };
+        c44.active_cage_profile_idx = 0;
+        SaveAppConfig(c44);
+        AppConfig r44 = LoadAppConfig();
+        bool rtOk = !r44.cage_profiles.empty() &&
+                    r44.cage_profiles[0].name == L"Gaming Profile" &&
+                    r44.cage_profiles[0].ram_hard_cap_mb == 5120 &&
+                    r44.cage_profiles[0].cpu_hard_cap_pct == 10 &&
+                    r44.cage_profiles[0].auto_trigger == true;
+        Check("44. Issue #43 Resource Cage Profile config.ini Round-Trip Persistence", rtOk,
+              "Profiles=" + std::to_string(r44.cage_profiles.size()) +
+              ", CapMB=" + std::to_string(r44.cage_profiles.empty() ? 0 : r44.cage_profiles[0].ram_hard_cap_mb) +
+              ", CpuPct=" + std::to_string(r44.cage_profiles.empty() ? 0 : r44.cage_profiles[0].cpu_hard_cap_pct));
+    }
+
+    ShutdownResourceCage();
     RequestCleanerShutdown();
     // Clean teardown
     if (piMon.hProcess) { TerminateProcess(piMon.hProcess, 0); WaitForSingleObject(piMon.hProcess, 2000); CloseHandle(piMon.hProcess); CloseHandle(piMon.hThread); }

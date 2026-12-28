@@ -79,14 +79,14 @@ def capture_hwnd(hwnd, out_png: pathlib.Path, include_popups=False):
     return w, h
 
 def tab_center_x(cw: int, idx: int) -> int:
-    tw = [174, 148, 102, 190, 186, 80, 134, 136]
+    tw = [166, 142, 98, 180, 174, 76, 128, 114, 134]
     tot = sum(tw)
-    avail = max(400, cw - 28 - 7 * 6)
+    avail = max(400, cw - 28 - 8 * 6)
     if tot > avail:
         scale = avail / tot
         used = 0
-        for i in range(8):
-            tw[i] = max(60, avail - used) if i == 7 else max(58, int(tw[i] * scale))
+        for i in range(9):
+            tw[i] = max(60, avail - used) if i == 8 else max(58, int(tw[i] * scale))
             used += tw[i]
     x = 14
     for i in range(idx):
@@ -316,7 +316,11 @@ def main():
         for sp in swarm_procs:
             subprocess.run(["taskkill", "/F", "/T", "/PID", str(sp.pid)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         time.sleep(0.4)
-        log("[GUI] All 15 native Windows GUI screenshots (including Macro Hotkey Recording & Tab 7 Target Planner) captured cleanly.")
+        # v9.6.0 Issue #43: Tab 8 Resource Cage Profiles
+        click_client(hwnd, tab_center_x(cw, 8), 128)
+        time.sleep(0.7)
+        capture_hwnd(hwnd, EVID / "14_tab8_resource_cage.png")
+        log("[GUI] All 16 native Windows GUI screenshots (including Tab 8 Resource Cage Profiles) captured cleanly.")
 
         # 8. Live Heavy-Use GUI Stress Storm + Anti-Stutter UI Ping + GDI/USER/Handle Leak Check + MP4 Video
         kernel32 = ctypes.windll.kernel32

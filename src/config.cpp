@@ -171,6 +171,36 @@ AppConfig LoadAppConfig() {
         }
     }
 
+    // v9.6.0 Resource Cage Profiles
+    int cageCnt = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"ResourceCage", L"Count", 0, path.c_str())), 0, 32);
+    c.active_cage_profile_idx = static_cast<int>(GetPrivateProfileIntW(L"ResourceCage", L"ActiveIndex", 0, path.c_str()));
+    c.cage_profiles.clear();
+    for (int i = 0; i < cageCnt; ++i) {
+        std::wstring sec = L"CageProfile" + std::to_wstring(i);
+        ResourceCageProfile p = MakeDefaultGamingCageProfile();
+        wchar_t buf[4096] = {};
+        if (GetPrivateProfileStringW(sec.c_str(), L"Name", p.name.c_str(), buf, 256, path.c_str()) > 0) p.name = buf;
+        p.ram_hard_cap_mb             = std::clamp(static_cast<uint32_t>(GetPrivateProfileIntW(sec.c_str(), L"RamCapMb", static_cast<int>(p.ram_hard_cap_mb), path.c_str())), 256u, 262144u);
+        p.cpu_hard_cap_pct            = std::clamp(static_cast<uint32_t>(GetPrivateProfileIntW(sec.c_str(), L"CpuCapPct", static_cast<int>(p.cpu_hard_cap_pct), path.c_str())), 1u, 100u);
+        p.pin_to_ecores               = GetPrivateProfileIntW(sec.c_str(), L"PinECores", 1, path.c_str()) != 0;
+        p.lower_priority_io           = GetPrivateProfileIntW(sec.c_str(), L"LowPrioIo", 1, path.c_str()) != 0;
+        p.inherit_global_exclusions   = GetPrivateProfileIntW(sec.c_str(), L"InheritGlobal", 1, path.c_str()) != 0;
+        p.include_kernel_pools_in_cap = GetPrivateProfileIntW(sec.c_str(), L"IncludeKernelPools", 0, path.c_str()) != 0;
+        p.auto_trigger                = GetPrivateProfileIntW(sec.c_str(), L"AutoTrigger", 0, path.c_str()) != 0;
+        GetPrivateProfileStringW(sec.c_str(), L"ExcludedProcs", p.excluded_procs.c_str(), buf, 4096, path.c_str());
+        p.excluded_procs = buf;
+        GetPrivateProfileStringW(sec.c_str(), L"TriggerProcs", p.trigger_procs.c_str(), buf, 4096, path.c_str());
+        p.trigger_procs = buf;
+        c.cage_profiles.push_back(std::move(p));
+    }
+    if (c.cage_profiles.empty()) {
+        c.cage_profiles.push_back(MakeDefaultGamingCageProfile());
+        c.active_cage_profile_idx = 0;
+    }
+    if (c.active_cage_profile_idx < 0 || c.active_cage_profile_idx >= static_cast<int>(c.cage_profiles.size())) {
+        c.active_cage_profile_idx = 0;
+    }
+
     SetActiveLogLevel(static_cast<LogLevel>(c.log_level));
     LogEvent(LogLevel::TRACE, L"CONFIG",
              L"Loaded config from " + path +
@@ -267,6 +297,25 @@ void SaveAppConfig(const AppConfig& c) {
         const auto& e = c.excluded[i];
         std::wstring val = e.name + L"|" + e.exe_path + L"|" + e.timestamp;
         WritePrivateProfileStringW(L"Excluded", (L"Item" + std::to_wstring(i)).c_str(), val.c_str(), path.c_str());
+    }
+
+    WritePrivateProfileSectionW(L"ResourceCage", L"\0\0", path.c_str());
+    WritePrivateProfileStringW(L"ResourceCage", L"Count", std::to_wstring(c.cage_profiles.size()).c_str(), path.c_str());
+    WritePrivateProfileStringW(L"ResourceCage", L"ActiveIndex", std::to_wstring(c.active_cage_profile_idx).c_str(), path.c_str());
+    for (size_t i = 0; i < c.cage_profiles.size(); ++i) {
+        const auto& p = c.cage_profiles[i];
+        std::wstring sec = L"CageProfile" + std::to_wstring(i);
+        WritePrivateProfileSectionW(sec.c_str(), L"\0\0", path.c_str());
+        WritePrivateProfileStringW(sec.c_str(), L"Name", p.name.c_str(), path.c_str());
+        WritePrivateProfileStringW(sec.c_str(), L"RamCapMb", std::to_wstring(p.ram_hard_cap_mb).c_str(), path.c_str());
+        WritePrivateProfileStringW(sec.c_str(), L"CpuCapPct", std::to_wstring(p.cpu_hard_cap_pct).c_str(), path.c_str());
+        putB(sec.c_str(), L"PinECores", p.pin_to_ecores);
+        putB(sec.c_str(), L"LowPrioIo", p.lower_priority_io);
+        putB(sec.c_str(), L"InheritGlobal", p.inherit_global_exclusions);
+        putB(sec.c_str(), L"IncludeKernelPools", p.include_kernel_pools_in_cap);
+        putB(sec.c_str(), L"AutoTrigger", p.auto_trigger);
+        WritePrivateProfileStringW(sec.c_str(), L"ExcludedProcs", p.excluded_procs.c_str(), path.c_str());
+        WritePrivateProfileStringW(sec.c_str(), L"TriggerProcs", p.trigger_procs.c_str(), path.c_str());
     }
 
     LogEvent(LogLevel::TRACE, L"CONFIG",
