@@ -106,6 +106,7 @@ uint64_t                           g_last_cage_log_ms       = 0;
 uint32_t                           g_mod_flush_count        = 0;
 uint32_t                           g_comp_trim_count        = 0;
 std::atomic<bool>                  g_cage_shutdown{false};
+std::atomic<bool>                  g_cage_active_atomic{false};
 
 PFN_NtSetInformationProcess ResolveNtSetInfoProc() {
     static PFN_NtSetInformationProcess fn = []() -> PFN_NtSetInformationProcess {
@@ -499,6 +500,7 @@ bool ActivateResourceCage(const ResourceCageProfile& profile,
         g_cage_job                = hJob;
         g_cage_job_cpu_only       = hJobCpuOnly;
         g_cage_active             = true;
+        g_cage_active_atomic.store(true, std::memory_order_release);
         g_cage_auto_triggered     = auto_triggered;
         g_active_cage_profile     = profile;
         g_last_overhead_drain_ms  = 0;
@@ -537,6 +539,7 @@ void DeactivateResourceCage() {
     ReleaseAllHardWsCapsLocked();
     CloseCageJobLocked();
     g_cage_active = false;
+    g_cage_active_atomic.store(false, std::memory_order_release);
     g_cage_auto_triggered = false;
     g_cage_status = ResourceCageStatus{};
     LogEvent(LogLevel::INFO, L"CAGE",
@@ -545,8 +548,7 @@ void DeactivateResourceCage() {
 }
 
 bool IsResourceCageActive() {
-    std::lock_guard<std::mutex> lk(g_cage_mtx);
-    return g_cage_active;
+    return g_cage_active_atomic.load(std::memory_order_acquire);
 }
 
 ResourceCageStatus TickResourceCage(const std::vector<ExcludedEntry>& global_excluded) {
@@ -815,6 +817,12 @@ ResourceCageStatus GetResourceCageStatus() {
 void EvaluateResourceCageAutoTrigger(const std::vector<ResourceCageProfile>& profiles,
                                      const std::vector<ExcludedEntry>& global_excluded) {
     if (g_cage_shutdown.load(std::memory_order_relaxed)) return;
+
+    bool anyAutoTrigger = false;
+    for (const auto& p : profiles) {
+        if (p.auto_trigger && !p.trigger_procs.empty()) { anyAutoTrigger = true; break; }
+    }
+    if (!anyAutoTrigger && !g_cage_active_atomic.load(std::memory_order_acquire)) return;
 
     // Collect currently running exe names (lowercased)
     std::unordered_set<std::wstring> runningExes;

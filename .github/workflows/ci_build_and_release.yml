@@ -87,6 +87,8 @@ jobs:
             -municode -static -static-libgcc -static-libstdc++ `
             -ladvapi32 -lpsapi -ldxgi -liphlpapi -lpdh -lole32 -lversion -luser32
 
+          New-Item -ItemType Directory -Force -Path build | Out-Null
+          Copy-Item res\app.res build\app.res -Force
           Get-Item SystemMemoryManager.exe | Select-Object Name, Length
 
       - name: Save Fail-Safe Build Checkpoint (Always)
