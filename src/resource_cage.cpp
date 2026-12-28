@@ -481,7 +481,7 @@ ResourceCageStatus TickResourceCage(const std::vector<ExcludedEntry>& global_exc
     uint64_t kernelPoolBytes = 0;
     if (profCopy.include_kernel_pools_in_cap) {
         MemoryStats ms = QueryMemoryStats();
-        kernelPoolBytes = ms.kernel_nonpaged_bytes + ms.kernel_paged_bytes;
+        kernelPoolBytes = ms.kernel_nonpaged + ms.kernel_paged;
     }
 
     std::lock_guard<std::mutex> lk(g_cage_mtx);
