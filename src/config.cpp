@@ -185,7 +185,7 @@ AppConfig LoadAppConfig() {
         p.pin_to_ecores               = GetPrivateProfileIntW(sec.c_str(), L"PinECores", 1, path.c_str()) != 0;
         p.lower_priority_io           = GetPrivateProfileIntW(sec.c_str(), L"LowPrioIo", 1, path.c_str()) != 0;
         p.inherit_global_exclusions   = GetPrivateProfileIntW(sec.c_str(), L"InheritGlobal", 1, path.c_str()) != 0;
-        p.include_kernel_pools_in_cap = GetPrivateProfileIntW(sec.c_str(), L"IncludeKernelPools", 0, path.c_str()) != 0;
+        p.include_kernel_pools_in_cap = GetPrivateProfileIntW(sec.c_str(), L"AggressiveOverheadDrain", 1, path.c_str()) != 0;
         p.auto_trigger                = GetPrivateProfileIntW(sec.c_str(), L"AutoTrigger", 0, path.c_str()) != 0;
         GetPrivateProfileStringW(sec.c_str(), L"ExcludedProcs", p.excluded_procs.c_str(), buf, 4096, path.c_str());
         p.excluded_procs = buf;
@@ -312,7 +312,7 @@ void SaveAppConfig(const AppConfig& c) {
         putB(sec.c_str(), L"PinECores", p.pin_to_ecores);
         putB(sec.c_str(), L"LowPrioIo", p.lower_priority_io);
         putB(sec.c_str(), L"InheritGlobal", p.inherit_global_exclusions);
-        putB(sec.c_str(), L"IncludeKernelPools", p.include_kernel_pools_in_cap);
+        putB(sec.c_str(), L"AggressiveOverheadDrain", p.include_kernel_pools_in_cap);
         putB(sec.c_str(), L"AutoTrigger", p.auto_trigger);
         WritePrivateProfileStringW(sec.c_str(), L"ExcludedProcs", p.excluded_procs.c_str(), path.c_str());
         WritePrivateProfileStringW(sec.c_str(), L"TriggerProcs", p.trigger_procs.c_str(), path.c_str());

@@ -824,6 +824,160 @@ int wmain() {
               ", CpuPct=" + std::to_string(r44.cage_profiles.empty() ? 0 : r44.cage_profiles[0].cpu_hard_cap_pct));
     }
 
+    // 45. Issue #44/#46 Verification: System-Wide Non-Excluded RAM Barrier Crushes Caged MemHog Even When cagedRam < cap
+    {
+        PROCESS_INFORMATION piCage{};
+        STARTUPINFOW siCage{};
+        siCage.cb = sizeof(siCage);
+        std::wstring readyCage = appDir + L"hog_cage.ready";
+        DeleteFileW(readyCage.c_str());
+        std::wstring cmdCage = L"\"" + appDir + L"smm_memhog.exe\" 220 \"" + readyCage + L"\"";
+        std::vector<wchar_t> cmdBuf(cmdCage.begin(), cmdCage.end());
+        cmdBuf.push_back(L'\0');
+        BOOL spawned = CreateProcessW(nullptr, cmdBuf.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, appDir.c_str(), &siCage, &piCage);
+        bool readyOk = false;
+        if (spawned) {
+            for (int w = 0; w < 60; ++w) {
+                if (GetFileAttributesW(readyCage.c_str()) != INVALID_FILE_ATTRIBUTES) { readyOk = true; break; }
+                Sleep(100);
+            }
+        }
+        uint64_t wsBefore = 0, wsAfter = 0;
+        if (spawned && readyOk) {
+            PROCESS_MEMORY_COUNTERS_EX pmc{};
+            pmc.cb = sizeof(pmc);
+            if (GetProcessMemoryInfo(piCage.hProcess, reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof(pmc))) {
+                wsBefore = static_cast<uint64_t>(pmc.WorkingSetSize);
+            }
+            MemoryStats msNow = QueryMemoryStats();
+            // Set cap intentionally BELOW current PhysUsed (so NonExclPhysUsed > cap even though cagedRam < cap!)
+            uint32_t tightCapMb = (msNow.phys_used > 1024ULL * 1024ULL * 1024ULL)
+                ? static_cast<uint32_t>((msNow.phys_used / (1024ULL * 1024ULL)) - 512ULL)
+                : 512u;
+            if (tightCapMb < 256u) tightCapMb = 256u;
+
+            ResourceCageProfile gp45 = MakeDefaultGamingCageProfile();
+            gp45.ram_hard_cap_mb = tightCapMb;
+            gp45.cpu_hard_cap_pct = 10;
+            gp45.excluded_procs = L""; // Do NOT exclude smm_memhog.exe
+            gp45.inherit_global_exclusions = false;
+            gp45.include_kernel_pools_in_cap = true;
+
+            ActivateResourceCage(gp45, {}, false);
+            Sleep(300);
+            ResourceCageStatus st45 = TickResourceCage({});
+            Sleep(250);
+            if (GetProcessMemoryInfo(piCage.hProcess, reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof(pmc))) {
+                wsAfter = static_cast<uint64_t>(pmc.WorkingSetSize);
+            }
+            DeactivateResourceCage();
+            ResourceCageStatus stOff45 = GetResourceCageStatus();
+
+            bool crushed = (wsBefore > 150ULL * 1024ULL * 1024ULL) &&
+                           (wsAfter < 40ULL * 1024ULL * 1024ULL) &&
+                           st45.barrier_breached &&
+                           st45.ws_throttled_count > 0 &&
+                           st45.non_excl_phys_bytes >= st45.caged_ram_bytes &&
+                           !stOff45.active;
+            Check("45. Issue #44/#46 System-Wide Non-Excl RAM Barrier Crushes Caged Hog (HARDWS_MAX + EmptyWS)",
+                  crushed,
+                  "BeforeMB=" + std::to_string(wsBefore / (1024ULL * 1024ULL)) +
+                  ", AfterMB=" + std::to_string(wsAfter / (1024ULL * 1024ULL)) +
+                  ", TightCapMB=" + std::to_string(tightCapMb) +
+                  ", Sealed=" + std::to_string(st45.ws_throttled_count) +
+                  ", ModFlushes=" + std::to_string(st45.mod_flush_count));
+        } else {
+            Check("45. Issue #44/#46 System-Wide Non-Excl RAM Barrier Crushes Caged Hog (HARDWS_MAX + EmptyWS)",
+                  false, "Failed to spawn smm_memhog.exe");
+        }
+        if (piCage.hProcess) {
+            TerminateProcess(piCage.hProcess, 0);
+            WaitForSingleObject(piCage.hProcess, 2000);
+            CloseHandle(piCage.hProcess);
+            CloseHandle(piCage.hThread);
+        }
+        DeleteFileW(readyCage.c_str());
+    }
+
+    // 46. Issue #45/#46 Verification: Sandboxed Nested-Job Process Still Counted, Preemptively Sealed & RAM-Capped
+    {
+        HANDLE hOuterJob = CreateJobObjectW(nullptr, nullptr);
+        PROCESS_INFORMATION piNest{};
+        STARTUPINFOW siNest{};
+        siNest.cb = sizeof(siNest);
+        std::wstring readyNest = appDir + L"hog_nest.ready";
+        DeleteFileW(readyNest.c_str());
+        std::wstring cmdNest = L"\"" + appDir + L"smm_memhog.exe\" 160 \"" + readyNest + L"\"";
+        std::vector<wchar_t> cmdBuf(cmdNest.begin(), cmdNest.end());
+        cmdBuf.push_back(L'\0');
+        BOOL spawned = CreateProcessW(nullptr, cmdBuf.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, appDir.c_str(), &siNest, &piNest);
+        bool readyOk = false;
+        if (spawned) {
+            if (hOuterJob) AssignProcessToJobObject(hOuterJob, piNest.hProcess);
+            for (int w = 0; w < 60; ++w) {
+                if (GetFileAttributesW(readyNest.c_str()) != INVALID_FILE_ATTRIBUTES) { readyOk = true; break; }
+                Sleep(100);
+            }
+        }
+        uint64_t wsBefore = 0, wsAfter = 0;
+        if (spawned && readyOk) {
+            PROCESS_MEMORY_COUNTERS_EX pmc{};
+            pmc.cb = sizeof(pmc);
+            if (GetProcessMemoryInfo(piNest.hProcess, reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof(pmc))) {
+                wsBefore = static_cast<uint64_t>(pmc.WorkingSetSize);
+            }
+            // Test preemptive sealing even with a generous cap (5120 MB) followed by tight barrier crush
+            ResourceCageProfile gp46 = MakeDefaultGamingCageProfile();
+            gp46.ram_hard_cap_mb = 256; // Force breach
+            gp46.excluded_procs = L"";
+            gp46.inherit_global_exclusions = false;
+            ActivateResourceCage(gp46, {}, false);
+            Sleep(250);
+            ResourceCageStatus st46 = TickResourceCage({});
+            Sleep(200);
+            if (GetProcessMemoryInfo(piNest.hProcess, reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof(pmc))) {
+                wsAfter = static_cast<uint64_t>(pmc.WorkingSetSize);
+            }
+            DeactivateResourceCage();
+
+            bool ok46 = (wsBefore > 100ULL * 1024ULL * 1024ULL) &&
+                        (wsAfter < 40ULL * 1024ULL * 1024ULL) &&
+                        (st46.ws_throttled_count > 0);
+            Check("46. Issue #45/#46 Sandboxed Nested-Job Process Still Counted & HARDWS_MAX Crushed",
+                  ok46,
+                  "BeforeMB=" + std::to_string(wsBefore / (1024ULL * 1024ULL)) +
+                  ", AfterMB=" + std::to_string(wsAfter / (1024ULL * 1024ULL)) +
+                  ", Sealed=" + std::to_string(st46.ws_throttled_count));
+        } else {
+            Check("46. Issue #45/#46 Sandboxed Nested-Job Process Still Counted & HARDWS_MAX Crushed",
+                  false, "Failed to spawn nested smm_memhog.exe");
+        }
+        if (piNest.hProcess) {
+            TerminateProcess(piNest.hProcess, 0);
+            WaitForSingleObject(piNest.hProcess, 2000);
+            CloseHandle(piNest.hProcess);
+            CloseHandle(piNest.hThread);
+        }
+        if (hOuterJob) CloseHandle(hOuterJob);
+        DeleteFileW(readyNest.c_str());
+    }
+
+    // 47. Issue #45 Verification: Preemptive HARDWS_MAX Sealing While Under Cap (Anti-Reload-Spike)
+    {
+        ResourceCageProfile gp47 = MakeDefaultGamingCageProfile();
+        gp47.ram_hard_cap_mb = 65536; // Generous cap -> NOT breached, should still preemptively seal caged procs!
+        gp47.excluded_procs = L"";
+        gp47.inherit_global_exclusions = false;
+        ActivateResourceCage(gp47, {}, false);
+        ResourceCageStatus st47 = GetResourceCageStatus();
+        DeactivateResourceCage();
+        bool ok47 = st47.active && !st47.barrier_breached && st47.ws_throttled_count > 0;
+        Check("47. Issue #45 Preemptive HARDWS_MAX Sealing While Under Cap (Anti-Reload-Spike)",
+              ok47,
+              "Breached=" + std::string(st47.barrier_breached ? "YES" : "NO") +
+              ", PreemptivelySealed=" + std::to_string(st47.ws_throttled_count));
+    }
+
     ShutdownResourceCage();
     RequestCleanerShutdown();
     // Clean teardown
