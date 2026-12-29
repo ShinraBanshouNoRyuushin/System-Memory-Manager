@@ -82,6 +82,7 @@ struct ResourceCageStatus {
     int          trimmed_last_tick        = 0;
     uint32_t     mod_flush_count          = 0;
     uint32_t     comp_trim_count          = 0;
+    uint32_t     standby_purge_count      = 0;
     uint32_t     ppl_ring0_trim_count     = 0;
     DWORD_PTR    ecore_affinity_mask      = 0;
     bool         ecore_pinned             = false;

@@ -48,17 +48,20 @@ constexpr ULONG kProcessPagePriority        = 39;
 constexpr ULONG kSystemMemoryListInfo       = 80;
 constexpr ULONG kMemoryEmptyWorkingSetsCmd  = 2;
 constexpr ULONG kMemoryFlushModifiedListCmd = 3;
+constexpr ULONG kMemoryPurgeStandbyListCmd  = 4;
 
-// v9.7.1 True Per-Entity Hard-Cap Convergence + Anti-Strangulation (Issues #61/#62):
+// v9.7.2 Immediate Post-Cage RAM Drain + True PPL Convergence (Issues #63/#64):
 // - Single-process entity floor: 1 MB (256 pages).
 // - Multi-PID proportional slice floor: 256 KB (64 pages) with 96 KB (24 pages) minWs so minWs < maxWs.
-// - Controlled single-shot WS trim (moves excess pages to in-RAM Standby, NOT disk) + HARDWS_MAX_ENABLE
-//   with IoPriorityNormal(2), PagePriority=3, and 4s per-PID hysteresis cooldown prevents freezes/crashes.
+// - Controlled single-shot WS trim + HARDWS_MAX_ENABLE with IoPriorityNormal(2), PagePriority=3,
+//   4s per-PID hysteresis cooldown, AND immediate 4-stage Post-Cage Drain (FlushModified -> CompTrim
+//   -> Post-Compress FlushModified -> PurgeStandby) in BOTH Isolated and System-Wide modes so total
+//   system RAM drops immediately without leaving GBs stranded in Modified/Standby lists.
 constexpr uint64_t kOsMinSafeHardWsBytes    = 1ULL * 1024ULL * 1024ULL;
 constexpr uint64_t kMinPidHardWsBytes       = 256ULL * 1024ULL;
 constexpr uint64_t kAbsMinWsBytes           = 96ULL * 1024ULL;
 constexpr uint64_t kWsAdjustCooldownMs      = 4000ULL;
-constexpr uint64_t kPplRing0TrimCooldownMs  = 10000ULL;
+constexpr uint64_t kPplRing0TrimCooldownMs  = 4000ULL;
 
 struct SmmMemoryPriorityInfo {
     ULONG MemoryPriority;
@@ -147,6 +150,7 @@ uint64_t                           g_last_ppl_ring0_trim_ms = 0;
 uint64_t                           g_last_cage_log_ms       = 0;
 uint32_t                           g_mod_flush_count        = 0;
 uint32_t                           g_comp_trim_count        = 0;
+uint32_t                           g_standby_purge_count    = 0;
 uint32_t                           g_ppl_ring0_trim_count   = 0;
 std::atomic<bool>                  g_cage_shutdown{false};
 std::atomic<bool>                  g_cage_active_atomic{false};
@@ -175,6 +179,16 @@ bool FlushModifiedPageListDirect() {
     auto fn = ResolveNtSetSysInfo();
     if (!fn) return false;
     ULONG cmd = kMemoryFlushModifiedListCmd;
+    LONG st = fn(kSystemMemoryListInfo, &cmd, sizeof(cmd));
+    return st >= 0;
+}
+
+// v9.7.2 Issue #63: Purge Standby List (priorities 0-7) immediately after flushing Modified pages
+// and trimming Compression Store so reclaimed physical RAM reflects immediately in Task Manager.
+bool PurgeStandbyListDirect() {
+    auto fn = ResolveNtSetSysInfo();
+    if (!fn) return false;
+    ULONG cmd = kMemoryPurgeStandbyListCmd;
     LONG st = fn(kSystemMemoryListInfo, &cmd, sizeof(cmd));
     return st >= 0;
 }
@@ -436,14 +450,18 @@ void CloseCageJobLocked() {
     g_assigned_job_pids.clear();
 }
 
-bool ApplyHardWsBarrierToPid(DWORD pid, uint64_t currentWs, uint64_t targetMaxWs, bool forceControlledTrim, bool /*isGuiProc*/) {
+bool ApplyHardWsBarrierToPid(DWORD pid, uint64_t currentWs, uint64_t targetMaxWs, bool forceControlledTrim, bool /*isGuiProc*/, bool* accessDeniedOut = nullptr) {
+    if (accessDeniedOut) *accessDeniedOut = false;
     uint64_t maxWs = std::max(targetMaxWs, kMinPidHardWsBytes);
     uint64_t minWs = std::clamp(maxWs / 4ULL, kAbsMinWsBytes, 2ULL * 1024ULL * 1024ULL);
     if (minWs >= maxWs) minWs = std::min(kAbsMinWsBytes, (maxWs > 65536ULL) ? (maxWs - 65536ULL) : 81920ULL);
 
     HANDLE hProc = OpenProcess(PROCESS_SET_QUOTA | PROCESS_SET_INFORMATION, FALSE, pid);
     if (!hProc) hProc = OpenProcess(PROCESS_SET_QUOTA, FALSE, pid);
-    if (!hProc) return false;
+    if (!hProc) {
+        if (accessDeniedOut && GetLastError() == ERROR_ACCESS_DENIED) *accessDeniedOut = true;
+        return false;
+    }
 
     // v9.7.1 Issue #62 (True Hard-Cap Convergence + Anti-Strangulation):
     // On Windows, HARDWS_MAX_ENABLE alone caps future page-fault growth but does NOT synchronously
@@ -1052,6 +1070,7 @@ bool ActivateResourceCage(const ResourceCageProfile& profile,
         g_last_cage_log_ms        = 0;
         g_mod_flush_count         = 0;
         g_comp_trim_count         = 0;
+        g_standby_purge_count     = 0;
         g_ppl_ring0_trim_count    = 0;
         g_cage_status             = ResourceCageStatus{};
         g_cage_status.active      = true;
@@ -1277,13 +1296,10 @@ ResourceCageStatus TickResourceCage(const std::vector<ExcludedEntry>& global_exc
                         if (assignedPrimary && g_cage_status.ecore_pinned) savedSt.affinity_modified = true;
                         if (assignedPrimary && profCopy.lower_priority_io) savedSt.priority_modified = true;
                         journalDirty = true;
-                    } else if (GetLastError() == ERROR_ACCESS_DENIED) {
-                        ++pplCnt;
-                        if (pplBlockedSet.insert(ToLowerTrim(n.exe_name)).second) {
-                            if (!pplBlockedList.empty()) pplBlockedList += L";";
-                            pplBlockedList += n.exe_name;
-                        }
                     }
+                    // v9.7.2 Issue #64: Do NOT classify sandboxed Chromium/Brave/Gemini child processes as PPL
+                    // merely because AssignProcessToJobObject or PROCESS_TERMINATE returned ERROR_ACCESS_DENIED.
+                    // True PPL status is verified below only when OpenProcess(PROCESS_SET_QUOTA) actually fails!
                     if (profCopy.lower_priority_io) {
                         if (SetPriorityClass(hProc, BELOW_NORMAL_PRIORITY_CLASS)) {
                             savedSt.priority_modified = true;
@@ -1295,13 +1311,6 @@ ResourceCageStatus TickResourceCage(const std::vector<ExcludedEntry>& global_exc
                     }
                     CloseHandle(hProc);
                 } else {
-                    if (GetLastError() == ERROR_ACCESS_DENIED) {
-                        ++pplCnt;
-                        if (pplBlockedSet.insert(ToLowerTrim(n.exe_name)).second) {
-                            if (!pplBlockedList.empty()) pplBlockedList += L";";
-                            pplBlockedList += n.exe_name;
-                        }
-                    }
                     HANDLE hInfo = OpenProcess(PROCESS_SET_INFORMATION, FALSE, n.pid);
                     if (hInfo) {
                         if (profCopy.lower_priority_io) {
@@ -1448,18 +1457,23 @@ ResourceCageStatus TickResourceCage(const std::vector<ExcludedEntry>& global_exc
                 if ((capMatches && !wsOverTarget) || (inCooldown && capIt != g_throttled_ws_caps.end())) continue;
 
                 SavedProcState& wsSt = CaptureOriginalProcStateLocked(p->pid);
-                if (ApplyHardWsBarrierToPid(p->pid, p->ws_bytes, targetWs, wsOverTarget, isGui)) {
+                bool quotaDenied = false;
+                if (ApplyHardWsBarrierToPid(p->pid, p->ws_bytes, targetWs, wsOverTarget, isGui, &quotaDenied)) {
                     wsSt.ws_modified = true;
                     g_throttled_ws_caps[p->pid] = targetWs;
                     g_last_ws_adjust_ms[p->pid] = tickNowMs;
                     journalDirty = true;
                     ++trimmedNow;
-                } else if (wsOverTarget || pplBlockedSet.find(lowExe) != pplBlockedSet.end()) {
-                    anyPplTargetOverCap = true;
-                    if (pplBlockedSet.insert(lowExe).second) {
-                        ++pplCnt;
-                        if (!pplBlockedList.empty()) pplBlockedList += L";";
-                        pplBlockedList += p->exe_name;
+                } else if (quotaDenied || wsOverTarget) {
+                    if (quotaDenied) {
+                        if (wsOverTarget || p->ws_bytes == 0) anyPplTargetOverCap = true;
+                        if (pplBlockedSet.insert(lowExe).second) {
+                            ++pplCnt;
+                            if (!pplBlockedList.empty()) pplBlockedList += L";";
+                            pplBlockedList += p->exe_name;
+                        }
+                    } else if (wsOverTarget) {
+                        anyPplTargetOverCap = true;
                     }
                 }
             }
@@ -1528,15 +1542,8 @@ ResourceCageStatus TickResourceCage(const std::vector<ExcludedEntry>& global_exc
         }
 
         uint64_t nowMs = GetTickCount64();
-        // Never run system-wide kernel Overhead Drain in Isolated Entity mode!
-        if (!isIsolatedMode && breached && profCopy.include_kernel_pools_in_cap && !IsBgDrainActive()) {
-            if (g_last_overhead_drain_ms == 0 || (nowMs - g_last_overhead_drain_ms) >= 3500ULL) {
-                g_last_overhead_drain_ms = nowMs;
-                triggerOverheadDrain = true;
-            }
-        }
-        // v9.7.1 Issue #61: Ring-0 PPL Fallback Caging when PPL-protected entities (MsMpEng.exe,
-        // Memory Compression, NisSrv.exe, MpDefenderCoreService.exe) reject user-mode OpenProcess.
+        // v9.7.1/v9.7.2 Issues #61/#64: Ring-0 PPL Fallback Caging ONLY for genuinely PPL-blocked
+        // entities (MsMpEng.exe, Memory Compression, Defender services) whose OpenProcess(PROCESS_SET_QUOTA) failed.
         if (hasMemCompTarget && drainCompBytes > static_cast<uint64_t>(pplCompCapMb) * 1024ULL * 1024ULL) {
             if (g_last_ppl_ring0_trim_ms == 0 || (nowMs - g_last_ppl_ring0_trim_ms) >= kPplRing0TrimCooldownMs) {
                 triggerPplCompTrim = true;
@@ -1551,6 +1558,26 @@ ResourceCageStatus TickResourceCage(const std::vector<ExcludedEntry>& global_exc
         } else if (triggerPplCompTrim) {
             g_last_ppl_ring0_trim_ms = nowMs;
             pplTrimLogNames = pplBlockedList;
+        }
+
+        // v9.7.2 Issue #63: Immediate Post-Cage RAM Drain in BOTH Isolated & System-Wide modes!
+        // Trimming working sets moves GBs of dirty private pages into Modified Page List & Compression Store
+        // (which Task Manager still counts as "In Use" RAM). FlushModified -> CompTrim -> Post-Compress
+        // FlushModified -> PurgeStandby only touches ALREADY-evicted pages (0% impact on Excluded active WS)
+        // so total system RAM % drops immediately upon caging without waiting for manual RAM cleaning.
+        bool wantPostCageDrain =
+            (trimmedNow > 0) ||
+            triggerPplWsTrim ||
+            triggerPplCompTrim ||
+            (drainModBytes >= 64ULL * 1024ULL * 1024ULL) ||
+            (drainCompBytes >= 128ULL * 1024ULL * 1024ULL) ||
+            (!isIsolatedMode && breached && profCopy.include_kernel_pools_in_cap);
+        if (wantPostCageDrain && !IsBgDrainActive()) {
+            uint64_t minDrainInterval = (trimmedNow > 0 || triggerPplWsTrim) ? 1500ULL : 3500ULL;
+            if (g_last_overhead_drain_ms == 0 || (nowMs - g_last_overhead_drain_ms) >= minDrainInterval) {
+                g_last_overhead_drain_ms = nowMs;
+                triggerOverheadDrain = true;
+            }
         }
 
         g_cage_status.barrier_breached         = breached;
@@ -1571,6 +1598,7 @@ ResourceCageStatus TickResourceCage(const std::vector<ExcludedEntry>& global_exc
         g_cage_status.trimmed_last_tick        = trimmedNow;
         g_cage_status.mod_flush_count          = g_mod_flush_count;
         g_cage_status.comp_trim_count          = g_comp_trim_count;
+        g_cage_status.standby_purge_count      = g_standby_purge_count;
         g_cage_status.ppl_ring0_trim_count     = g_ppl_ring0_trim_count;
         g_cage_status.last_tick_ms             = nowMs;
         outStatus = g_cage_status;
@@ -1623,38 +1651,72 @@ ResourceCageStatus TickResourceCage(const std::vector<ExcludedEntry>& global_exc
         }
     }
 
-    // 3. Execute Kernel Overhead Drain OUTSIDE the mutex (strictly epoch-guarded so deactivation immediately aborts!)
+    // 3. Execute 4-Stage Post-Cage RAM Drain OUTSIDE the mutex (Issue #63 — BOTH Isolated & System-Wide,
+    // strictly epoch-guarded so deactivation aborts immediately):
+    // Stage 1: FlushModifiedPageList -> Stage 2: ForceTrimCompressionStore -> Stage 3: Post-Compress
+    // FlushModifiedPageList -> Stage 4: PurgeStandbyList (+ SystemFileCache in System-Wide mode).
     if (triggerOverheadDrain &&
         g_cage_active_atomic.load(std::memory_order_acquire) &&
         g_cage_generation.load(std::memory_order_acquire) == myGen) {
-        bool didComp = false;
-        bool didMod  = false;
-        if (drainCompBytes > 64ULL * 1024ULL * 1024ULL &&
-            g_cage_generation.load(std::memory_order_acquire) == myGen) {
-            if (ForceTrimCompressionStoreForCage(64)) didComp = true;
-        }
-        if (drainCacheBytes > 128ULL * 1024ULL * 1024ULL &&
-            g_cage_generation.load(std::memory_order_acquire) == myGen) {
-            TrimSystemFileCacheOnly();
-        }
-        if ((drainModBytes > 64ULL * 1024ULL * 1024ULL || trimmedNow > 0) &&
+        MemoryStats preDrain = QueryMemoryStats();
+        bool didMod     = false;
+        bool didComp    = false;
+        bool didStandby = false;
+
+        // Stage 1: Drain dirty private pages just evicted from caged working sets out of Modified Page List
+        if ((preDrain.modified_bytes >= 16ULL * 1024ULL * 1024ULL || trimmedNow > 0 || triggerPplWsTrim) &&
             g_cage_generation.load(std::memory_order_acquire) == myGen) {
             if (FlushModifiedPageListDirect()) didMod = true;
         }
-        if (didComp || didMod) {
+
+        // Stage 2: Trim Compression Store (which absorbs compressed pages during Stage 1 Modified flush!)
+        MemoryStats midDrain = QueryMemoryStats();
+        if ((midDrain.comp_ws_bytes > 32ULL * 1024ULL * 1024ULL || didMod || triggerPplCompTrim) &&
+            g_cage_generation.load(std::memory_order_acquire) == myGen) {
+            if (ForceTrimCompressionStoreForCage(32)) didComp = true;
+        }
+
+        // Stage 3: Post-Compress Modified flush (drains pages written out by Compression Store trim)
+        if (didComp && g_cage_generation.load(std::memory_order_acquire) == myGen) {
+            FlushModifiedPageListDirect();
+        }
+
+        // Optional System-Wide File Cache trim
+        if (profCopy.mode == CageMode::SYSTEM_WIDE &&
+            preDrain.cache_bytes > 128ULL * 1024ULL * 1024ULL &&
+            g_cage_generation.load(std::memory_order_acquire) == myGen) {
+            TrimSystemFileCacheOnly();
+        }
+
+        // Stage 4: Purge Standby List so reclaimed pages move to Free/Zero immediately in Task Manager
+        if ((didMod || didComp || trimmedNow > 0 || triggerPplWsTrim || midDrain.standby_bytes >= 128ULL * 1024ULL * 1024ULL) &&
+            g_cage_generation.load(std::memory_order_acquire) == myGen) {
+            if (PurgeStandbyListDirect()) didStandby = true;
+        }
+
+        if (didComp || didMod || didStandby) {
+            MemoryStats postDrain = QueryMemoryStats();
             std::lock_guard<std::mutex> lk(g_cage_mtx);
             // v9.6.3 ZERO-LINGER EPOCH GUARD: Never mutate g_cage_status or log if deactivated mid-drain!
             if (g_cage_active && g_cage_generation.load(std::memory_order_acquire) == myGen) {
-                if (didComp) ++g_comp_trim_count;
-                if (didMod)  ++g_mod_flush_count;
-                g_cage_status.comp_trim_count = g_comp_trim_count;
-                g_cage_status.mod_flush_count = g_mod_flush_count;
+                if (didComp)    ++g_comp_trim_count;
+                if (didMod)     ++g_mod_flush_count;
+                if (didStandby) ++g_standby_purge_count;
+                g_cage_status.comp_trim_count     = g_comp_trim_count;
+                g_cage_status.mod_flush_count     = g_mod_flush_count;
+                g_cage_status.standby_purge_count = g_standby_purge_count;
                 outStatus = g_cage_status;
                 LogEvent(LogLevel::INFO, L"CAGE",
-                         L"Overhead Drain completed | CompTrim=" + std::wstring(didComp ? L"OK" : L"SKIP") +
-                         L" | ModFlush=" + std::wstring(didMod ? L"OK" : L"SKIP") +
-                         L" (TotalModFlushes=" + std::to_wstring(g_mod_flush_count) +
-                         L", TotalCompTrims=" + std::to_wstring(g_comp_trim_count) + L")");
+                         L"Post-Cage RAM Drain completed | ModFlush=" + std::wstring(didMod ? L"OK" : L"SKIP") +
+                         L" | CompTrim=" + std::wstring(didComp ? L"OK" : L"SKIP") +
+                         L" | StandbyPurge=" + std::wstring(didStandby ? L"OK" : L"SKIP") +
+                         L" | Mod=" + FormatBytes(static_cast<int64_t>(preDrain.modified_bytes)) +
+                         L"->" + FormatBytes(static_cast<int64_t>(postDrain.modified_bytes)) +
+                         L" | PhysUsed=" + FormatBytes(static_cast<int64_t>(preDrain.phys_used)) +
+                         L"->" + FormatBytes(static_cast<int64_t>(postDrain.phys_used)) +
+                         L" (Flushes=" + std::to_wstring(g_mod_flush_count) +
+                         L", CompTrims=" + std::to_wstring(g_comp_trim_count) +
+                         L", StandbyPurges=" + std::to_wstring(g_standby_purge_count) + L")");
             }
         }
     }
