@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(SystemMemoryManager VERSION 9.3.0 LANGUAGES CXX)
+project(SystemMemoryManager VERSION 9.6.1 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -10,6 +10,7 @@ add_executable(SystemMemoryManager WIN32
     src/authority.cpp
     src/config.cpp
     src/telemetry_hw.cpp
+    src/resource_cage.cpp
     res/app.rc
 )
 

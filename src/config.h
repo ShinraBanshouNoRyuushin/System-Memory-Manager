@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ntapi_cleaner.h"
+#include "resource_cage.h"
 #include <vector>
 #include <string>
 
@@ -74,6 +75,8 @@ struct AppConfig {
 
     std::vector<MonitoredRule> monitored;
     std::vector<ExcludedEntry> excluded;
+    int active_cage_profile_idx = 0;
+    std::vector<ResourceCageProfile> cage_profiles;
 };
 
 AppConfig LoadAppConfig();

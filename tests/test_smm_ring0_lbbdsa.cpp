@@ -1,5 +1,6 @@
 #include "../src/authority.h"
 #include "../src/config.h"
+#include "../src/resource_cage.h"
 #include "../src/ntapi_cleaner.h"
 #include "../src/telemetry_hw.h"
 
@@ -722,6 +723,264 @@ int wmain() {
               ", Findings=" + std::to_string(diag40.findings.size()));
     }
 
+    // 41. Issue #42 Verification: Decoupled BG_DRAIN MemoryFlushModifiedList + Post-Flush Standby Mop-Up Under 30s VolFlush Cooldown
+    {
+        Sleep(1800); // Expire 1.5s ModPF debounce while 30s VolFlush/Registry Anti-Thrash cooldown remains active
+        auto t42_0 = std::chrono::steady_clock::now();
+        CleanReport rep42 = CleanMemory(REDUCT_MASK_ALL, L"CI-DecoupledModPF-42", exclList, true, false);
+        double ms42 = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t42_0).count();
+        for (int w = 0; w < 40 && IsBgDrainActive(); ++w) Sleep(100);
+        Sleep(200);
+        std::wstring tail42 = ReadLogTail(8192);
+        bool hasModFlush = tail42.find(L"[Parallel Pass] MemoryFlushModifiedList NTSTATUS=") != std::wstring::npos;
+        bool hasStandbyMop = tail42.find(L"[Post-Flush Mop-Up] MemoryPurgeStandbyList NTSTATUS=") != std::wstring::npos;
+        bool hasAntiThrash = tail42.find(L"ModifiedPageList decoupled") != std::wstring::npos;
+        Check("41. Issue #42 Decoupled BG_DRAIN ModPF Flush + Post-Flush Standby Mop-Up Under 30s VolFlush Cooldown",
+              ms42 < 2500.0 && !rep42.regions.empty() && hasModFlush && hasStandbyMop && hasAntiThrash,
+              "FgElapsed=" + std::to_string(static_cast<int>(ms42)) + " ms, ModFlush=" + (hasModFlush ? "YES" : "NO") +
+              ", PostStandbyMop=" + (hasStandbyMop ? "YES" : "NO") + ", AntiThrashDecoupled=" + (hasAntiThrash ? "YES" : "NO"));
+    }
+
+    // 42. Issue #43 Verification: OS Critical Shield Manifest + Parent-Child Exclusion Inheritance & Explorer Boundary
+    {
+        const auto& manifest = GetCriticalOsUncagedManifest();
+        bool hasCore = manifest.size() >= 30 &&
+                       IsCriticalOsUncagedProcess(4, L"System") &&
+                       IsCriticalOsUncagedProcess(100, L"dwm.exe") &&
+                       IsCriticalOsUncagedProcess(101, L"audiodg.exe") &&
+                       IsCriticalOsUncagedProcess(102, L"csrss.exe") &&
+                       IsCriticalOsUncagedProcess(103, L"explorer.exe") &&
+                       IsCriticalOsUncagedProcess(104, L"SystemMemoryManager.exe") &&
+                       !IsCriticalOsUncagedProcess(105, L"chrome.exe");
+        ResourceCageProfile gp = MakeDefaultGamingCageProfile();
+        gp.excluded_procs = L"Client-Win64-Shipping.exe"; // Only game excluded; vgtray.exe NOT excluded yet
+        gp.inherit_global_exclusions = false;
+        std::vector<CageProcNode> tree = {
+            { 1000, 4,    L"explorer.exe",              50000000ULL, CageRole::CAGED },
+            { 2000, 1000, L"chrome.exe",               400000000ULL, CageRole::CAGED }, // Child of explorer -> MUST stay CAGED
+            { 3000, 1000, L"Client-Win64-Shipping.exe", 500000000ULL, CageRole::CAGED }, // Excluded root
+            { 3001, 3000, L"GameAntiCheatChild.exe",    60000000ULL, CageRole::CAGED }, // Child of game -> MUST inherit
+            { 3002, 3001, L"GameWebViewGrandchild.exe", 40000000ULL, CageRole::CAGED }, // Grandchild -> MUST inherit
+            { 4000, 1000, L"vgtray.exe",                30000000ULL, CageRole::CAGED }, // Discrete external -> CAGED until listed
+        };
+        ClassifyProcessesForCage(tree, gp, {});
+        bool treeOk = (tree[0].role == CageRole::OS_CRITICAL) &&
+                      (tree[1].role == CageRole::CAGED) &&
+                      (tree[2].role == CageRole::EXCLUDED_DIRECT) &&
+                      (tree[3].role == CageRole::EXCLUDED_INHERITED) &&
+                      (tree[4].role == CageRole::EXCLUDED_INHERITED) &&
+                      (tree[5].role == CageRole::CAGED);
+        gp.excluded_procs = L"Client-Win64-Shipping.exe;vgtray.exe";
+        ClassifyProcessesForCage(tree, gp, {});
+        bool manualOk = (tree[5].role == CageRole::EXCLUDED_DIRECT);
+        Check("42. Issue #43 OS Critical Shield Manifest + Parent-Child Exclusion Inheritance & Explorer Boundary",
+              hasCore && treeOk && manualOk,
+              "ManifestCount=" + std::to_string(manifest.size()) +
+              ", TreeInheritOK=" + (treeOk ? "YES" : "NO") + ", ManualDiscreteOK=" + (manualOk ? "YES" : "NO"));
+    }
+
+    // 43. Issue #43 Verification: Live Windows Kernel Resource Cage (Job Object 10% CPU Hard Cap + RAM Barrier + Clean Release)
+    {
+        ResourceCageProfile gp = MakeDefaultGamingCageProfile();
+        gp.cpu_hard_cap_pct = 10;
+        gp.ram_hard_cap_mb  = 5120;
+        gp.excluded_procs   = L"smm_memhog.exe";
+        gp.inherit_global_exclusions = true;
+        bool actOk = ActivateResourceCage(gp, exclList, false);
+        ResourceCageStatus stOn = GetResourceCageStatus();
+        DeactivateResourceCage();
+        ResourceCageStatus stOff = GetResourceCageStatus();
+        bool liveOk = actOk && stOn.active && stOn.verified_job_cpu_rate == 1000 &&
+                      stOn.os_critical_count >= 5 && stOn.caged_count > 0 && !stOff.active;
+        Check("43. Issue #43 Live Kernel Resource Cage (Job Object 10% CPU Hard Cap + RAM Cap + Clean Release)",
+              liveOk,
+              "VerifiedJobCpuRate=" + std::to_string(stOn.verified_job_cpu_rate) +
+              ", Caged=" + std::to_string(stOn.caged_count) +
+              ", ExclDir=" + std::to_string(stOn.excluded_direct_count) +
+              ", OSCrit=" + std::to_string(stOn.os_critical_count) +
+              ", Released=" + (!stOff.active ? "YES" : "NO"));
+    }
+
+    // 44. Issue #43 Verification: Resource Cage Profile config.ini Round-Trip Persistence
+    {
+        AppConfig c44 = LoadAppConfig();
+        ResourceCageProfile p44 = MakeDefaultGamingCageProfile();
+        p44.name = L"Gaming Profile";
+        p44.ram_hard_cap_mb = 5120;
+        p44.cpu_hard_cap_pct = 10;
+        p44.auto_trigger = true;
+        c44.cage_profiles = { p44 };
+        c44.active_cage_profile_idx = 0;
+        SaveAppConfig(c44);
+        AppConfig r44 = LoadAppConfig();
+        bool rtOk = !r44.cage_profiles.empty() &&
+                    r44.cage_profiles[0].name == L"Gaming Profile" &&
+                    r44.cage_profiles[0].ram_hard_cap_mb == 5120 &&
+                    r44.cage_profiles[0].cpu_hard_cap_pct == 10 &&
+                    r44.cage_profiles[0].auto_trigger == true;
+        Check("44. Issue #43 Resource Cage Profile config.ini Round-Trip Persistence", rtOk,
+              "Profiles=" + std::to_string(r44.cage_profiles.size()) +
+              ", CapMB=" + std::to_string(r44.cage_profiles.empty() ? 0 : r44.cage_profiles[0].ram_hard_cap_mb) +
+              ", CpuPct=" + std::to_string(r44.cage_profiles.empty() ? 0 : r44.cage_profiles[0].cpu_hard_cap_pct));
+    }
+
+    // 45. Issue #44/#46 Verification: System-Wide Non-Excluded RAM Barrier Crushes Caged MemHog Even When cagedRam < cap
+    {
+        PROCESS_INFORMATION piCage{};
+        STARTUPINFOW siCage{};
+        siCage.cb = sizeof(siCage);
+        std::wstring readyCage = appDir + L"hog_cage.ready";
+        DeleteFileW(readyCage.c_str());
+        std::wstring cmdCage = L"\"" + appDir + L"smm_memhog.exe\" 220 \"" + readyCage + L"\"";
+        std::vector<wchar_t> cmdBuf(cmdCage.begin(), cmdCage.end());
+        cmdBuf.push_back(L'\0');
+        BOOL spawned = CreateProcessW(nullptr, cmdBuf.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, appDir.c_str(), &siCage, &piCage);
+        bool readyOk = false;
+        if (spawned) {
+            for (int w = 0; w < 60; ++w) {
+                if (GetFileAttributesW(readyCage.c_str()) != INVALID_FILE_ATTRIBUTES) { readyOk = true; break; }
+                Sleep(100);
+            }
+        }
+        uint64_t wsBefore = 0, wsAfter = 0;
+        if (spawned && readyOk) {
+            PROCESS_MEMORY_COUNTERS_EX pmc{};
+            pmc.cb = sizeof(pmc);
+            if (GetProcessMemoryInfo(piCage.hProcess, reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof(pmc))) {
+                wsBefore = static_cast<uint64_t>(pmc.WorkingSetSize);
+            }
+            MemoryStats msNow = QueryMemoryStats();
+            // Set cap intentionally BELOW current PhysUsed (so NonExclPhysUsed > cap even though cagedRam < cap!)
+            uint32_t tightCapMb = (msNow.phys_used > 1024ULL * 1024ULL * 1024ULL)
+                ? static_cast<uint32_t>((msNow.phys_used / (1024ULL * 1024ULL)) - 512ULL)
+                : 512u;
+            if (tightCapMb < 256u) tightCapMb = 256u;
+
+            ResourceCageProfile gp45 = MakeDefaultGamingCageProfile();
+            gp45.ram_hard_cap_mb = tightCapMb;
+            gp45.cpu_hard_cap_pct = 10;
+            gp45.excluded_procs = L""; // Do NOT exclude smm_memhog.exe
+            gp45.inherit_global_exclusions = false;
+            gp45.include_kernel_pools_in_cap = true;
+
+            ActivateResourceCage(gp45, {}, false);
+            ResourceCageStatus st45Act = GetResourceCageStatus();
+            Sleep(300);
+            ResourceCageStatus st45 = TickResourceCage({});
+            Sleep(250);
+            if (GetProcessMemoryInfo(piCage.hProcess, reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof(pmc))) {
+                wsAfter = static_cast<uint64_t>(pmc.WorkingSetSize);
+            }
+            DeactivateResourceCage();
+            ResourceCageStatus stOff45 = GetResourceCageStatus();
+
+            bool barrierFired = st45Act.barrier_breached || st45.barrier_breached || st45.mod_flush_count > 0;
+            bool crushed = (wsBefore > 150ULL * 1024ULL * 1024ULL) &&
+                           (wsAfter < 40ULL * 1024ULL * 1024ULL) &&
+                           barrierFired &&
+                           st45.ws_throttled_count > 0 &&
+                           st45.non_excl_phys_bytes >= st45.caged_ram_bytes &&
+                           !stOff45.active;
+            Check("45. Issue #44/#46 System-Wide Non-Excl RAM Barrier Crushes Caged Hog (HARDWS_MAX + EmptyWS)",
+                  crushed,
+                  "BeforeMB=" + std::to_string(wsBefore / (1024ULL * 1024ULL)) +
+                  ", AfterMB=" + std::to_string(wsAfter / (1024ULL * 1024ULL)) +
+                  ", TightCapMB=" + std::to_string(tightCapMb) +
+                  ", Sealed=" + std::to_string(st45.ws_throttled_count) +
+                  ", ModFlushes=" + std::to_string(st45.mod_flush_count));
+        } else {
+            Check("45. Issue #44/#46 System-Wide Non-Excl RAM Barrier Crushes Caged Hog (HARDWS_MAX + EmptyWS)",
+                  false, "Failed to spawn smm_memhog.exe");
+        }
+        if (piCage.hProcess) {
+            TerminateProcess(piCage.hProcess, 0);
+            WaitForSingleObject(piCage.hProcess, 2000);
+            CloseHandle(piCage.hProcess);
+            CloseHandle(piCage.hThread);
+        }
+        DeleteFileW(readyCage.c_str());
+    }
+
+    // 46. Issue #45/#46 Verification: Sandboxed Nested-Job Process Still Counted, Preemptively Sealed & RAM-Capped
+    {
+        HANDLE hOuterJob = CreateJobObjectW(nullptr, nullptr);
+        PROCESS_INFORMATION piNest{};
+        STARTUPINFOW siNest{};
+        siNest.cb = sizeof(siNest);
+        std::wstring readyNest = appDir + L"hog_nest.ready";
+        DeleteFileW(readyNest.c_str());
+        std::wstring cmdNest = L"\"" + appDir + L"smm_memhog.exe\" 160 \"" + readyNest + L"\"";
+        std::vector<wchar_t> cmdBuf(cmdNest.begin(), cmdNest.end());
+        cmdBuf.push_back(L'\0');
+        BOOL spawned = CreateProcessW(nullptr, cmdBuf.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, appDir.c_str(), &siNest, &piNest);
+        bool readyOk = false;
+        if (spawned) {
+            if (hOuterJob) AssignProcessToJobObject(hOuterJob, piNest.hProcess);
+            for (int w = 0; w < 60; ++w) {
+                if (GetFileAttributesW(readyNest.c_str()) != INVALID_FILE_ATTRIBUTES) { readyOk = true; break; }
+                Sleep(100);
+            }
+        }
+        uint64_t wsBefore = 0, wsAfter = 0;
+        if (spawned && readyOk) {
+            PROCESS_MEMORY_COUNTERS_EX pmc{};
+            pmc.cb = sizeof(pmc);
+            if (GetProcessMemoryInfo(piNest.hProcess, reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof(pmc))) {
+                wsBefore = static_cast<uint64_t>(pmc.WorkingSetSize);
+            }
+            // Test preemptive sealing even with a generous cap (5120 MB) followed by tight barrier crush
+            ResourceCageProfile gp46 = MakeDefaultGamingCageProfile();
+            gp46.ram_hard_cap_mb = 256; // Force breach
+            gp46.excluded_procs = L"";
+            gp46.inherit_global_exclusions = false;
+            ActivateResourceCage(gp46, {}, false);
+            Sleep(250);
+            ResourceCageStatus st46 = TickResourceCage({});
+            Sleep(200);
+            if (GetProcessMemoryInfo(piNest.hProcess, reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof(pmc))) {
+                wsAfter = static_cast<uint64_t>(pmc.WorkingSetSize);
+            }
+            DeactivateResourceCage();
+
+            bool ok46 = (wsBefore > 100ULL * 1024ULL * 1024ULL) &&
+                        (wsAfter < 40ULL * 1024ULL * 1024ULL) &&
+                        (st46.ws_throttled_count > 0);
+            Check("46. Issue #45/#46 Sandboxed Nested-Job Process Still Counted & HARDWS_MAX Crushed",
+                  ok46,
+                  "BeforeMB=" + std::to_string(wsBefore / (1024ULL * 1024ULL)) +
+                  ", AfterMB=" + std::to_string(wsAfter / (1024ULL * 1024ULL)) +
+                  ", Sealed=" + std::to_string(st46.ws_throttled_count));
+        } else {
+            Check("46. Issue #45/#46 Sandboxed Nested-Job Process Still Counted & HARDWS_MAX Crushed",
+                  false, "Failed to spawn nested smm_memhog.exe");
+        }
+        if (piNest.hProcess) {
+            TerminateProcess(piNest.hProcess, 0);
+            WaitForSingleObject(piNest.hProcess, 2000);
+            CloseHandle(piNest.hProcess);
+            CloseHandle(piNest.hThread);
+        }
+        if (hOuterJob) CloseHandle(hOuterJob);
+        DeleteFileW(readyNest.c_str());
+    }
+
+    // 47. Issue #45 Verification: Preemptive HARDWS_MAX Sealing While Under Cap (Anti-Reload-Spike)
+    {
+        ResourceCageProfile gp47 = MakeDefaultGamingCageProfile();
+        gp47.ram_hard_cap_mb = 65536; // Generous cap -> NOT breached, should still preemptively seal caged procs!
+        gp47.excluded_procs = L"";
+        gp47.inherit_global_exclusions = false;
+        ActivateResourceCage(gp47, {}, false);
+        ResourceCageStatus st47 = GetResourceCageStatus();
+        DeactivateResourceCage();
+        bool ok47 = st47.active && !st47.barrier_breached && st47.ws_throttled_count > 0;
+        Check("47. Issue #45 Preemptive HARDWS_MAX Sealing While Under Cap (Anti-Reload-Spike)",
+              ok47,
+              "Breached=" + std::string(st47.barrier_breached ? "YES" : "NO") +
+              ", PreemptivelySealed=" + std::to_string(st47.ws_throttled_count));
+    }
+
+    ShutdownResourceCage();
     RequestCleanerShutdown();
     // Clean teardown
     if (piMon.hProcess) { TerminateProcess(piMon.hProcess, 0); WaitForSingleObject(piMon.hProcess, 2000); CloseHandle(piMon.hProcess); CloseHandle(piMon.hThread); }
