@@ -193,7 +193,7 @@ constexpr int IDC_DIAG_BTN_COPY          = 1852;
 constexpr int IDC_DIAG_BTN_EXPORT        = 1853;
 constexpr int IDC_DIAG_BTN_CLOSE         = 1854;
 
-// Tab 8: Resource Cage Profiles (v9.6.3)
+// Tab 8: Resource Cage Profiles (v9.7.0)
 constexpr int IDC_COMBO_CAGE_PROFILE     = 1901;
 constexpr int IDC_BTN_CAGE_TOGGLE        = 1902;
 constexpr int IDC_BTN_CAGE_SAVE          = 1903;
@@ -212,6 +212,11 @@ constexpr int IDC_EDIT_CAGE_TRIG         = 1915;
 constexpr int IDC_EDIT_CAGE_MANIFEST     = 1916;
 constexpr int IDC_BTN_CAGE_MODE_SYS      = 1917;
 constexpr int IDC_BTN_CAGE_MODE_ISO      = 1918;
+constexpr int IDC_LIST_ISO_RULES         = 1920;
+constexpr int IDC_EDIT_ISO_ENT_RAM       = 1921;
+constexpr int IDC_EDIT_ISO_ENT_CPU       = 1922;
+constexpr int IDC_BTN_ISO_SET_CUSTOM     = 1923;
+constexpr int IDC_BTN_ISO_UNPIN          = 1924;
 constexpr int IDC_EDIT_CAGE_TARGETS      = 1919;
 constexpr int IDC_CHK_CAGE_TARGET_CHLD   = 1920;
 
@@ -240,6 +245,7 @@ constexpr int IDM_PROC_COPY_PATH    = 2024;
 constexpr int IDM_PROC_COPY_CMD     = 2025;
 constexpr int IDM_PROC_PROPERTIES   = 2026;
 constexpr int IDM_PROC_ISOLATED_CAGE = 2028;
+constexpr int IDM_PROC_CAGE_TRIGGER  = 2029;
 
 struct RegionMeta {
     uint32_t       mask;
@@ -320,6 +326,8 @@ struct AppState {
     int   excl_badge_icon      = 0;
     HBITMAP hBmpMonMenu        = nullptr;
     HBITMAP hBmpExclMenu       = nullptr;
+    HBITMAP hBmpIsoCageMenu    = nullptr;
+    HBITMAP hBmpTrigMenu       = nullptr;
     std::vector<int> visible_proc_cols;
     int   proc_refresh_tick    = 0;
     int   last_layout_w        = 0;
@@ -332,6 +340,11 @@ struct AppState {
     bool  mon_all_checked      = true;
     float auth_anim_pos        = 0.0f;
     RECT  rcAuthCard{};
+    float op_mode_anim_pos     = 0.0f;
+    RECT  rcOpModeCard{};
+    RECT  rcSettingsModeCard{};
+    float cage_mode_anim_pos   = 0.0f;
+    RECT  rcCageModeCard{};
     float mon_anim_pos         = 1.0f;
     RECT  rcMonSliderCard{};
     RECT  rcIpBox{};
@@ -507,7 +520,7 @@ struct AppState {
     uint64_t last_profile_eval_ms = 0;
     uint64_t last_comp_gov_ms     = 0;
 
-    // Tab 8: Resource Cage Profiles (v9.6.3)
+    // Tab 8: Resource Cage Profiles (v9.7.0)
     HWND comboCageProfile = nullptr;
     HWND btnCageToggle    = nullptr;
     HWND btnCageSave      = nullptr;
@@ -524,6 +537,11 @@ struct AppState {
     HWND editCageExcl     = nullptr;
     HWND editCageTrig     = nullptr;
     HWND editCageManifest   = nullptr;
+    HWND listIsoRules       = nullptr;
+    HWND editIsoEntRam      = nullptr;
+    HWND editIsoEntCpu      = nullptr;
+    HWND btnIsoSetCustom    = nullptr;
+    HWND btnIsoUnpin        = nullptr;
     HWND btnCageModeSys     = nullptr;
     HWND btnCageModeIso     = nullptr;
     HWND editCageTargets    = nullptr;
@@ -752,7 +770,7 @@ void UpdateTrayIcon(const std::wstring& balloonTitle = L"", const std::wstring& 
     g.nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     g.nid.uCallbackMessage = WM_TRAYICON; g.nid.hIcon = g.hTrayIcon;
 
-    std::wstring tip = L"System Memory Manager v9.6.3 | RAM: " + FormatPercent(g.stats.phys_pct) +
+    std::wstring tip = L"System Memory Manager v9.7.0 | RAM: " + FormatPercent(g.stats.phys_pct) +
                        L" (" + FormatBytes(static_cast<int64_t>(g.stats.phys_avail)) + L" Free)";
     wcsncpy(g.nid.szTip, tip.c_str(), 127); g.nid.szTip[127] = L'\0';
 
@@ -1456,6 +1474,64 @@ HBITMAP CreateFunctionMenuBitmap(bool isExcluded) {
     if (bits) std::memset(bits, 0, sz * sz * 4);
     if (isExcluded) DrawExcludedBadgeIcon(mem, 0, 0, sz);
     else            DrawMonitoredBadgeIcon(mem, 0, 0, sz);
+    SelectObject(mem, ob); DeleteDC(mem); ReleaseDC(nullptr, scr);
+    return hBmp;
+}
+
+HBITMAP CreateIsoCageMenuBitmap() {
+    constexpr int sz = 16;
+    HDC scr = GetDC(nullptr);
+    HDC mem = CreateCompatibleDC(scr);
+    BITMAPINFO bmi{};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = sz; bmi.bmiHeader.biHeight = -sz;
+    bmi.bmiHeader.biPlanes = 1; bmi.bmiHeader.biBitCount = 32; bmi.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    HBITMAP hBmp = CreateDIBSection(scr, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    HGDIOBJ ob = SelectObject(mem, hBmp);
+    if (bits) std::memset(bits, 0, sz * sz * 4);
+    {
+        Gdiplus::Graphics gfx(mem);
+        gfx.SetSmoothingMode(Gdiplus::SmoothingModeHighQuality);
+        Gdiplus::SolidBrush bg(Gdiplus::Color(235, 124, 58, 237));
+        Gdiplus::Pen ring(Gdiplus::Color(255, 216, 180, 254), 1.4f);
+        gfx.FillEllipse(&bg, 1.5f, 1.5f, 13.0f, 13.0f);
+        gfx.DrawEllipse(&ring, 1.5f, 1.5f, 13.0f, 13.0f);
+        Gdiplus::Pen bars(Gdiplus::Color(255, 255, 255, 255), 1.2f);
+        gfx.DrawRectangle(&bars, 4.5f, 4.5f, 7.0f, 7.0f);
+        gfx.DrawLine(&bars, 8.0f, 3.0f, 8.0f, 13.0f);
+        gfx.DrawLine(&bars, 3.0f, 8.0f, 13.0f, 8.0f);
+    }
+    SelectObject(mem, ob); DeleteDC(mem); ReleaseDC(nullptr, scr);
+    return hBmp;
+}
+
+HBITMAP CreateTriggerMenuBitmap() {
+    constexpr int sz = 16;
+    HDC scr = GetDC(nullptr);
+    HDC mem = CreateCompatibleDC(scr);
+    BITMAPINFO bmi{};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = sz; bmi.bmiHeader.biHeight = -sz;
+    bmi.bmiHeader.biPlanes = 1; bmi.bmiHeader.biBitCount = 32; bmi.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    HBITMAP hBmp = CreateDIBSection(scr, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    HGDIOBJ ob = SelectObject(mem, hBmp);
+    if (bits) std::memset(bits, 0, sz * sz * 4);
+    {
+        Gdiplus::Graphics gfx(mem);
+        gfx.SetSmoothingMode(Gdiplus::SmoothingModeHighQuality);
+        Gdiplus::SolidBrush bg(Gdiplus::Color(235, 217, 119, 6));
+        Gdiplus::Pen ring(Gdiplus::Color(255, 253, 224, 71), 1.3f);
+        gfx.FillEllipse(&bg, 1.5f, 1.5f, 13.0f, 13.0f);
+        gfx.DrawEllipse(&ring, 1.5f, 1.5f, 13.0f, 13.0f);
+        Gdiplus::PointF bolt[6] = {
+            { 9.2f, 2.8f }, { 5.2f, 8.4f }, { 8.0f, 8.4f },
+            { 6.8f, 13.2f }, { 10.8f, 7.4f }, { 8.2f, 7.4f }
+        };
+        Gdiplus::SolidBrush wb(Gdiplus::Color(255, 255, 255, 255));
+        gfx.FillPolygon(&wb, bolt, 6);
+    }
     SelectObject(mem, ob); DeleteDC(mem); ReleaseDC(nullptr, scr);
     return hBmp;
 }
@@ -2278,9 +2354,47 @@ void AddSelectedProcessesToExcluded() {
     LogEvent(LogLevel::TRACE, L"PROCUI", L"Send to Excluded: selected=" + std::to_wstring(pids.size()) + L" added=" + std::to_wstring(added) + L" dupes=" + std::to_wstring(dupes));
 }
 
-void LoadSelectedCageProfileToUI() {
-    if (g.cfg.cage_profiles.empty()) g.cfg.cage_profiles.push_back(MakeDefaultGamingCageProfile());
+void LayoutControls(HWND hwnd);
+void SwitchTab(int tab);
+
+void PopulateIsoRulesList() {
+    if (!g.listIsoRules) return;
+    ListView_DeleteAllItems(g.listIsoRules);
+    if (g.cfg.cage_profiles.empty()) return;
     int idx = std::clamp(g.cfg.active_cage_profile_idx, 0, static_cast<int>(g.cfg.cage_profiles.size()) - 1);
+    auto& p = g.cfg.cage_profiles[static_cast<size_t>(idx)];
+    SyncIsolatedRulesWithTargets(p);
+    for (size_t i = 0; i < p.isolated_rules.size(); ++i) {
+        const auto& r = p.isolated_rules[i];
+        LVITEMW li{};
+        li.mask = LVIF_TEXT;
+        li.iItem = static_cast<int>(i);
+        std::wstring col0 = r.exe_name;
+        li.pszText = col0.data();
+        ListView_InsertItem(g.listIsoRules, &li);
+        std::wstring ramS = std::to_wstring(r.ram_hard_cap_mb) + L" MB";
+        std::wstring cpuS = std::to_wstring(r.cpu_hard_cap_pct) + L"%";
+        std::wstring pinS = r.custom_pinned ? L"[PINNED - Custom]" : L"Global (Auto)";
+        ListView_SetItemText(g.listIsoRules, static_cast<int>(i), 1, ramS.data());
+        ListView_SetItemText(g.listIsoRules, static_cast<int>(i), 2, cpuS.data());
+        ListView_SetItemText(g.listIsoRules, static_cast<int>(i), 3, pinS.data());
+    }
+}
+
+void LoadSelectedCageProfileToUI() {
+    if (g.cfg.cage_profiles.empty()) {
+        g.cfg.cage_profiles.push_back(MakeDefaultGamingCageProfile());
+        g.cfg.cage_profiles.push_back(MakeDefaultIsolatedCageProfile());
+    }
+    int idx = std::clamp(g.cfg.active_cage_profile_idx, 0, static_cast<int>(g.cfg.cage_profiles.size()) - 1);
+    CageMode desiredMode = static_cast<CageMode>(std::clamp(g.cfg.active_cage_mode, 0, 1));
+    if (g.cfg.cage_profiles[static_cast<size_t>(idx)].mode != desiredMode) {
+        int matchIdx = -1;
+        for (size_t i = 0; i < g.cfg.cage_profiles.size(); ++i) {
+            if (g.cfg.cage_profiles[i].mode == desiredMode) { matchIdx = static_cast<int>(i); break; }
+        }
+        if (matchIdx >= 0) idx = matchIdx;
+    }
     g.cfg.active_cage_profile_idx = idx;
     if (g.comboCageProfile) {
         SendMessageW(g.comboCageProfile, CB_RESETCONTENT, 0, 0);
@@ -2289,7 +2403,8 @@ void LoadSelectedCageProfileToUI() {
         }
         SendMessageW(g.comboCageProfile, CB_SETCURSEL, static_cast<WPARAM>(idx), 0);
     }
-    const auto& p = g.cfg.cage_profiles[static_cast<size_t>(idx)];
+    auto& p = g.cfg.cage_profiles[static_cast<size_t>(idx)];
+    SyncIsolatedRulesWithTargets(p);
     if (g.editCageName)    SetWindowTextW(g.editCageName, p.name.c_str());
     if (g.editCageRamMb)   SetWindowTextW(g.editCageRamMb, std::to_wstring(p.ram_hard_cap_mb).c_str());
     if (g.editCageCpuPct)  SetWindowTextW(g.editCageCpuPct, std::to_wstring(p.cpu_hard_cap_pct).c_str());
@@ -2297,6 +2412,7 @@ void LoadSelectedCageProfileToUI() {
     if (g.editCageTargets) SetWindowTextW(g.editCageTargets, p.target_procs.c_str());
     if (g.editCageTrig)    SetWindowTextW(g.editCageTrig, p.trigger_procs.c_str());
     g.cage_ui_mode        = p.mode;
+    g.cfg.active_cage_mode = static_cast<int>(p.mode);
     g.cage_ui_ecore       = p.pin_to_ecores;
     g.cage_ui_lowio       = p.lower_priority_io;
     g.cage_ui_inherit     = p.inherit_global_exclusions;
@@ -2318,6 +2434,7 @@ void LoadSelectedCageProfileToUI() {
         InvalidateRect(g.btnCageToggle, nullptr, FALSE);
     };
     refreshCageToggleLabel();
+    PopulateIsoRulesList();
     if (g.active_tab == 8) {
         bool isIso = (g.cage_ui_mode == CageMode::ISOLATED_ENTITIES);
         if (g.editCageExcl)      ShowWindow(g.editCageExcl,      isIso ? SW_HIDE : SW_SHOW);
@@ -2325,22 +2442,81 @@ void LoadSelectedCageProfileToUI() {
         if (g.chkCageInherit)    ShowWindow(g.chkCageInherit,    isIso ? SW_HIDE : SW_SHOW);
         if (g.chkCageKPools)     ShowWindow(g.chkCageKPools,     isIso ? SW_HIDE : SW_SHOW);
         if (g.chkCageTargetChld) ShowWindow(g.chkCageTargetChld, isIso ? SW_SHOW : SW_HIDE);
+        if (g.editCageManifest)  ShowWindow(g.editCageManifest,  isIso ? SW_HIDE : SW_SHOW);
+        if (g.listIsoRules)      ShowWindow(g.listIsoRules,      isIso ? SW_SHOW : SW_HIDE);
+        if (g.editIsoEntRam)     ShowWindow(g.editIsoEntRam,     isIso ? SW_SHOW : SW_HIDE);
+        if (g.editIsoEntCpu)     ShowWindow(g.editIsoEntCpu,     isIso ? SW_SHOW : SW_HIDE);
+        if (g.btnIsoSetCustom)   ShowWindow(g.btnIsoSetCustom,   isIso ? SW_SHOW : SW_HIDE);
+        if (g.btnIsoUnpin)       ShowWindow(g.btnIsoUnpin,       isIso ? SW_SHOW : SW_HIDE);
     }
-    HWND chks[] = { g.chkCageECore, g.chkCageLowIo, g.chkCageInherit, g.chkCageKPools, g.chkCageAutoTrig, g.chkCageTargetChld, g.btnCageModeSys, g.btnCageModeIso };
+    HWND chks[] = { g.chkCageECore, g.chkCageLowIo, g.chkCageInherit, g.chkCageKPools, g.chkCageAutoTrig, g.chkCageTargetChld };
     for (HWND h : chks) if (h) InvalidateRect(h, nullptr, FALSE);
+    if (g.hwnd) InvalidateRect(g.hwnd, nullptr, FALSE);
+}
+
+void SwitchCageScopeMode(CageMode newMode) {
+    g.cage_ui_mode = newMode;
+    g.cfg.active_cage_mode = static_cast<int>(newMode);
+    int matchIdx = -1;
+    for (size_t i = 0; i < g.cfg.cage_profiles.size(); ++i) {
+        if (g.cfg.cage_profiles[i].mode == newMode) { matchIdx = static_cast<int>(i); break; }
+    }
+    if (matchIdx < 0) {
+        g.cfg.cage_profiles.push_back((newMode == CageMode::ISOLATED_ENTITIES) ? MakeDefaultIsolatedCageProfile() : MakeDefaultGamingCageProfile());
+        matchIdx = static_cast<int>(g.cfg.cage_profiles.size()) - 1;
+    }
+    g.cfg.active_cage_profile_idx = matchIdx;
+    SaveAppConfig(g.cfg);
+    LoadSelectedCageProfileToUI();
+    SetStatusToast(newMode == CageMode::ISOLATED_ENTITIES
+        ? L"Switched to Isolated Entity Cage (persisted on-the-fly)."
+        : L"Switched to System-Wide Cage (persisted on-the-fly).");
+}
+
+void SetOperatingMode(bool enableCageMode, bool announce) {
+    if (g.cfg.cage_deployment_enabled == enableCageMode && !announce) {
+        if (g.hwnd) LayoutControls(g.hwnd);
+        return;
+    }
+    g.cfg.cage_deployment_enabled = enableCageMode;
+    if (enableCageMode) {
+        g.cfg.auto_clean_enabled = false;
+    } else {
+        if (IsResourceCageActive()) DeactivateResourceCage();
+    }
+    SaveAppConfig(g.cfg);
+    if (g.btnQuickClean) ShowWindow(g.btnQuickClean, enableCageMode ? SW_HIDE : SW_SHOW);
+    if (g.chkAutoClean)  ShowWindow(g.chkAutoClean,  enableCageMode ? SW_HIDE : SW_SHOW);
+    if (g.hwnd) LayoutControls(g.hwnd);
+    if (enableCageMode) {
+        if (g.active_tab == 0 || g.active_tab == 3 || announce) SwitchTab(8);
+        else SwitchTab(g.active_tab);
+        if (announce) SetStatusToast(L"Mode B: RAM Caging ENABLED — RAM Cleaning automatically disabled (persisted).");
+    } else {
+        if (g.active_tab == 8 || announce) SwitchTab(0);
+        else SwitchTab(g.active_tab);
+        if (announce) SetStatusToast(L"Mode A: RAM Cleaning ENABLED — Cage Deployment disabled (persisted).");
+    }
 }
 
 ResourceCageProfile ReadCageProfileFromUI() {
-    ResourceCageProfile p = (g.cage_ui_mode == CageMode::ISOLATED_ENTITIES) ? MakeDefaultIsolatedCageProfile() : MakeDefaultGamingCageProfile();
+    int idx = (!g.cfg.cage_profiles.empty())
+        ? std::clamp(g.cfg.active_cage_profile_idx, 0, static_cast<int>(g.cfg.cage_profiles.size()) - 1)
+        : -1;
+    ResourceCageProfile p = (idx >= 0)
+        ? g.cfg.cage_profiles[static_cast<size_t>(idx)]
+        : ((g.cage_ui_mode == CageMode::ISOLATED_ENTITIES) ? MakeDefaultIsolatedCageProfile() : MakeDefaultGamingCageProfile());
     wchar_t buf[4096] = {};
     p.mode = g.cage_ui_mode;
     if (g.editCageName && GetWindowTextW(g.editCageName, buf, 256) > 0) p.name = buf;
-    uint32_t minRam = (p.mode == CageMode::ISOLATED_ENTITIES) ? 64u : 256u;
+    uint32_t newRam = p.ram_hard_cap_mb;
     if (g.editCageRamMb && GetWindowTextW(g.editCageRamMb, buf, 32) > 0) {
-        p.ram_hard_cap_mb = std::clamp(static_cast<uint32_t>(_wtoi(buf)), minRam, 262144u);
+        long long v = _wtoll(buf);
+        newRam = (v > 0) ? static_cast<uint32_t>(std::min<long long>(v, 0x7FFFFFFFLL)) : 1u;
     }
+    uint32_t newCpu = p.cpu_hard_cap_pct;
     if (g.editCageCpuPct && GetWindowTextW(g.editCageCpuPct, buf, 32) > 0) {
-        p.cpu_hard_cap_pct = std::clamp(static_cast<uint32_t>(_wtoi(buf)), 1u, 100u);
+        newCpu = std::clamp(static_cast<uint32_t>(_wtoi(buf)), 1u, 100u);
     }
     if (g.editCageExcl)    { buf[0] = 0; GetWindowTextW(g.editCageExcl, buf, 4096); p.excluded_procs = buf; }
     if (g.editCageTargets) { buf[0] = 0; GetWindowTextW(g.editCageTargets, buf, 4096); p.target_procs = buf; }
@@ -2351,6 +2527,7 @@ ResourceCageProfile ReadCageProfileFromUI() {
     p.include_kernel_pools_in_cap = g.cage_ui_kpools;
     p.auto_trigger                = g.cage_ui_autotrig;
     p.include_target_children     = g.cage_ui_target_chld;
+    ApplyGlobalLimitsToUnpinnedIsolatedRules(p, newRam, newCpu);
     return p;
 }
 
@@ -2435,8 +2612,13 @@ void SwitchTab(int tab) {
     sw(g.editCageName, tab == 8); sw(g.editCageRamMb, tab == 8); sw(g.editCageCpuPct, tab == 8);
     sw(g.chkCageECore, tab == 8); sw(g.chkCageLowIo, tab == 8); sw(g.chkCageInherit, tab == 8);
     sw(g.chkCageKPools, tab == 8); sw(g.chkCageAutoTrig, tab == 8);
-    sw(g.editCageExcl, tab == 8); sw(g.editCageTargets, tab == 8); sw(g.editCageTrig, tab == 8); sw(g.editCageManifest, tab == 8);
-    sw(g.btnCageModeSys, tab == 8); sw(g.btnCageModeIso, tab == 8); sw(g.chkCageTargetChld, tab == 8);
+    bool isIso8 = (tab == 8 && g.cage_ui_mode == CageMode::ISOLATED_ENTITIES);
+    sw(g.editCageExcl, tab == 8 && !isIso8); sw(g.editCageTargets, isIso8); sw(g.editCageTrig, tab == 8);
+    sw(g.editCageManifest, tab == 8 && !isIso8);
+    sw(g.btnCageModeSys, false); sw(g.btnCageModeIso, false);
+    sw(g.chkCageTargetChld, isIso8);
+    sw(g.listIsoRules, isIso8); sw(g.editIsoEntRam, isIso8); sw(g.editIsoEntCpu, isIso8);
+    sw(g.btnIsoSetCustom, isIso8); sw(g.btnIsoUnpin, isIso8);
     if (tab == 8) LoadSelectedCageProfileToUI();
 
     RedrawWindow(g.hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
@@ -2833,6 +3015,123 @@ void DrawAuthoritySliderCard(HDC hdc, RECT client) {
     DrawTextW(hdc, L"Administrator", -1, &rL1, DT_CENTER | DT_SINGLELINE | DT_NOPREFIX);
     SetTextColor(hdc, (stage == 2) ? accent : COL_MUTED);
     DrawTextW(hdc, L"TI", -1, &rL2, DT_RIGHT | DT_SINGLELINE | DT_NOPREFIX);
+    SelectObject(hdc, of);
+}
+
+void DrawOperatingModeSliderCard(HDC hdc, RECT rcCard) {
+    bool cageMode = g.cfg.cage_deployment_enabled;
+    COLORREF cardBg = cageMode ? RGB(38, 18, 58) : RGB(12, 36, 32);
+    COLORREF cardBr = cageMode ? COL_PURPLE      : COL_GREEN;
+    COLORREF accent = cageMode ? RGB(216, 180, 254) : COL_GREEN_LT;
+    DrawRoundBox(hdc, rcCard, cardBg, cardBr, 8, 2);
+
+    Gdiplus::Graphics gfx(hdc);
+    gfx.SetSmoothingMode(Gdiplus::SmoothingModeHighQuality);
+
+    float tx0 = static_cast<float>(rcCard.left + 22);
+    float tx1 = static_cast<float>(rcCard.right - 22);
+    float ty  = static_cast<float>(rcCard.top + 14);
+    float tw  = std::max(60.0f, tx1 - tx0);
+
+    Gdiplus::Pen baseTrack(Gdiplus::Color(255, 55, 65, 81), 4.0f);
+    baseTrack.SetStartCap(Gdiplus::LineCapRound); baseTrack.SetEndCap(Gdiplus::LineCapRound);
+    gfx.DrawLine(&baseTrack, tx0, ty, tx1, ty);
+
+    float thumbX = tx0 + tw * std::clamp(g.op_mode_anim_pos, 0.0f, 1.0f);
+    Gdiplus::Color actCol = cageMode ? Gdiplus::Color(255, 168, 85, 247) : Gdiplus::Color(255, 34, 197, 94);
+    Gdiplus::Pen actTrack(actCol, 4.0f);
+    actTrack.SetStartCap(Gdiplus::LineCapRound); actTrack.SetEndCap(Gdiplus::LineCapRound);
+    if (cageMode) gfx.DrawLine(&actTrack, tx0, ty, thumbX, ty);
+    else          gfx.DrawLine(&actTrack, thumbX, ty, tx0 + 2.0f, ty);
+
+    Gdiplus::SolidBrush nb0(!cageMode ? actCol : Gdiplus::Color(255, 75, 85, 99));
+    Gdiplus::SolidBrush nb1(cageMode  ? actCol : Gdiplus::Color(255, 75, 85, 99));
+    gfx.FillEllipse(&nb0, tx0 - 4.0f, ty - 4.0f, 8.0f, 8.0f);
+    gfx.FillEllipse(&nb1, tx1 - 4.0f, ty - 4.0f, 8.0f, 8.0f);
+
+    Gdiplus::SolidBrush glowBr(Gdiplus::Color(70, actCol.GetR(), actCol.GetG(), actCol.GetB()));
+    gfx.FillEllipse(&glowBr, thumbX - 10.0f, ty - 10.0f, 20.0f, 20.0f);
+    Gdiplus::SolidBrush knobBr(Gdiplus::Color(255, 255, 255, 255));
+    Gdiplus::Pen knobPen(actCol, 2.0f);
+    gfx.FillEllipse(&knobBr, thumbX - 6.5f, ty - 6.5f, 13.0f, 13.0f);
+    gfx.DrawEllipse(&knobPen, thumbX - 6.5f, ty - 6.5f, 13.0f, 13.0f);
+
+    SetBkMode(hdc, TRANSPARENT);
+    HGDIOBJ of = SelectObject(hdc, g.hFontSmall);
+    int mid = (rcCard.left + rcCard.right) / 2;
+    RECT rL0{ rcCard.left + 8, rcCard.top + 24, mid, rcCard.bottom - 2 };
+    RECT rL1{ mid, rcCard.top + 24, rcCard.right - 8, rcCard.bottom - 2 };
+    SetTextColor(hdc, !cageMode ? accent : COL_MUTED);
+    DrawTextW(hdc, L"RAM Cleaning", -1, &rL0, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
+    SetTextColor(hdc, cageMode ? accent : COL_MUTED);
+    DrawTextW(hdc, L"RAM Caging", -1, &rL1, DT_RIGHT | DT_SINGLELINE | DT_NOPREFIX);
+    SelectObject(hdc, of);
+}
+
+void DrawCageModeSliderCard(HDC hdc, RECT rcCard) {
+    bool isIso = (g.cage_ui_mode == CageMode::ISOLATED_ENTITIES);
+    COLORREF cardBg = isIso ? RGB(38, 18, 58) : RGB(12, 38, 24);
+    COLORREF cardBr = isIso ? COL_PURPLE      : COL_GREEN;
+    COLORREF accent = isIso ? RGB(216, 180, 254) : COL_GREEN_LT;
+    DrawRoundBox(hdc, rcCard, cardBg, cardBr, 8, 2);
+
+    Gdiplus::Graphics gfx(hdc);
+    gfx.SetSmoothingMode(Gdiplus::SmoothingModeHighQuality);
+
+    float ix = static_cast<float>(rcCard.left + 10);
+    float iy = static_cast<float>(rcCard.top + 9);
+    if (isIso) {
+        Gdiplus::Pen cp(Gdiplus::Color(255, 216, 180, 254), 1.6f);
+        gfx.DrawEllipse(&cp, ix + 2.0f, iy + 2.0f, 14.0f, 14.0f);
+        gfx.DrawLine(&cp, ix + 9.0f, iy, ix + 9.0f, iy + 18.0f);
+        gfx.DrawLine(&cp, ix, iy + 9.0f, ix + 18.0f, iy + 9.0f);
+    } else {
+        Gdiplus::PointF sh[6] = {
+            { ix + 9.0f, iy + 1.0f }, { ix + 16.5f, iy + 4.0f },
+            { ix + 15.5f, iy + 11.5f }, { ix + 9.0f, iy + 17.0f },
+            { ix + 2.5f, iy + 11.5f }, { ix + 1.5f, iy + 4.0f }
+        };
+        Gdiplus::SolidBrush sb(Gdiplus::Color(235, 34, 197, 94));
+        gfx.FillPolygon(&sb, sh, 6);
+    }
+
+    float tx0 = static_cast<float>(rcCard.left + 44);
+    float tx1 = static_cast<float>(rcCard.right - 22);
+    float ty  = static_cast<float>(rcCard.top + 12);
+    float tw  = std::max(80.0f, tx1 - tx0);
+
+    Gdiplus::Pen baseTrack(Gdiplus::Color(255, 55, 65, 81), 4.0f);
+    baseTrack.SetStartCap(Gdiplus::LineCapRound); baseTrack.SetEndCap(Gdiplus::LineCapRound);
+    gfx.DrawLine(&baseTrack, tx0, ty, tx1, ty);
+
+    float thumbX = tx0 + tw * std::clamp(g.cage_mode_anim_pos, 0.0f, 1.0f);
+    Gdiplus::Color actCol = isIso ? Gdiplus::Color(255, 168, 85, 247) : Gdiplus::Color(255, 34, 197, 94);
+    Gdiplus::Pen actTrack(actCol, 4.0f);
+    actTrack.SetStartCap(Gdiplus::LineCapRound); actTrack.SetEndCap(Gdiplus::LineCapRound);
+    if (isIso) gfx.DrawLine(&actTrack, tx0, ty, thumbX, ty);
+    else       gfx.DrawLine(&actTrack, thumbX, ty, tx0 + 2.0f, ty);
+
+    Gdiplus::SolidBrush nb0(!isIso ? actCol : Gdiplus::Color(255, 75, 85, 99));
+    Gdiplus::SolidBrush nb1(isIso  ? actCol : Gdiplus::Color(255, 75, 85, 99));
+    gfx.FillEllipse(&nb0, tx0 - 4.0f, ty - 4.0f, 8.0f, 8.0f);
+    gfx.FillEllipse(&nb1, tx1 - 4.0f, ty - 4.0f, 8.0f, 8.0f);
+
+    Gdiplus::SolidBrush glowBr(Gdiplus::Color(70, actCol.GetR(), actCol.GetG(), actCol.GetB()));
+    gfx.FillEllipse(&glowBr, thumbX - 9.0f, ty - 9.0f, 18.0f, 18.0f);
+    Gdiplus::SolidBrush knobBr(Gdiplus::Color(255, 255, 255, 255));
+    Gdiplus::Pen knobPen(actCol, 2.0f);
+    gfx.FillEllipse(&knobBr, thumbX - 6.0f, ty - 6.0f, 12.0f, 12.0f);
+    gfx.DrawEllipse(&knobPen, thumbX - 6.0f, ty - 6.0f, 12.0f, 12.0f);
+
+    SetBkMode(hdc, TRANSPARENT);
+    HGDIOBJ of = SelectObject(hdc, g.hFontSmall);
+    int mid = static_cast<int>((tx0 + tx1) * 0.5f);
+    RECT rL0{ rcCard.left + 36, rcCard.top + 20, mid + 8, rcCard.bottom - 1 };
+    RECT rL1{ mid - 8, rcCard.top + 20, rcCard.right - 8, rcCard.bottom - 1 };
+    SetTextColor(hdc, !isIso ? accent : COL_MUTED);
+    DrawTextW(hdc, L"System-Wide Cage", -1, &rL0, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
+    SetTextColor(hdc, isIso ? accent : COL_MUTED);
+    DrawTextW(hdc, L"Isolated Entity Cage", -1, &rL1, DT_RIGHT | DT_SINGLELINE | DT_NOPREFIX);
     SelectObject(hdc, of);
 }
 
@@ -3764,9 +4063,10 @@ void PaintWindow(HWND hwnd) {
     FillRect(mem, &rc, g.hBrushRoot);
 
     SetBkMode(mem, TRANSPARENT);
-    HGDIOBJ of = SelectObject(mem, g.hFontTitle); SetTextColor(mem, COL_BLUE_LT);
+    HGDIOBJ of = SelectObject(mem, g.hFontTitle);
+    SetTextColor(mem, g.cfg.cage_deployment_enabled ? RGB(216, 180, 254) : COL_BLUE_LT);
     RECT rTitle{ 14, 12, 282, 40 };
-    DrawTextW(mem, L"System Memory Manager v9.6.3", -1, &rTitle, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
+    DrawTextW(mem, g.cfg.cage_deployment_enabled ? L"System Memory Manager v9.7.0 [CAGE]" : L"System Memory Manager v9.7.0", -1, &rTitle, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
 
     g.rcAuthPill = (rc.right < 1180) ? RECT{ 232, 13, 386, 39 } : RECT{ 286, 13, 448, 39 };
     COLORREF pillBg, pillBr, pillFg; std::wstring pillTxt;
@@ -3785,6 +4085,17 @@ void PaintWindow(HWND hwnd) {
     SelectObject(mem, of);
 
     DrawAuthoritySliderCard(mem, rc);
+    if (g.cfg.cage_deployment_enabled) {
+        g.rcOpModeCard = RECT{ rc.right - 336, 6, rc.right - 14, 48 };
+    } else {
+        g.rcOpModeCard = RECT{ g.rcAuthCard.left - 216, 6, g.rcAuthCard.left - 8, 48 };
+        if (g.rcOpModeCard.left < g.rcAuthPill.right + 6) {
+            g.rcOpModeCard = RECT{ rc.right - 336, 6, rc.right - 14, 48 };
+        }
+    }
+    if (g.rcOpModeCard.right - g.rcOpModeCard.left >= 160) {
+        DrawOperatingModeSliderCard(mem, g.rcOpModeCard);
+    }
 
     int cardW = (rc.right - 44) / 3;
     std::wstring pLeft  = L"Physical RAM: " + FormatBytes(static_cast<int64_t>(g.stats.phys_used)) + L" / " + FormatBytes(static_cast<int64_t>(g.stats.phys_total));
@@ -3848,6 +4159,8 @@ void PaintWindow(HWND hwnd) {
         DrawTextW(mem, L"Excluded processes and their verified child processes are protected from RAM/Pagefile trimming. (Ctrl+A, Shift+Click, Del)", -1, &rH, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
         SelectObject(mem, of);
     } else if (g.active_tab == 5) {
+        g.rcSettingsModeCard = RECT{ rc.right - 374, 152, rc.right - 16, 194 };
+        DrawOperatingModeSliderCard(mem, g.rcSettingsModeCard);
         DrawSettingsCards(mem, rc);
     } else if (g.active_tab == 6) {
         of = SelectObject(mem, g.hFontSmall); SetTextColor(mem, COL_MUTED);
@@ -3886,7 +4199,7 @@ void PaintWindow(HWND hwnd) {
                    L", Overhead: " + FormatBytes(static_cast<int64_t>(cs.overhead_bytes)) +
                    L", Excl: " + FormatBytes(static_cast<int64_t>(cs.excluded_ram_bytes)) +
                    L")   |   CPU Hard Cap: " + std::to_wstring(cs.cpu_cap_pct) + L"% (JobRate=" + std::to_wstring(cs.verified_job_cpu_rate) + L")"))
-            : L"Enforces native Windows Job Object CPU Hard Cap + Livelock-Proof Physical Working Set Ceiling (12/24 MB Anti-Freeze Floor — never freezes apps).";
+            : L"Anti-Strangulation Engine (v9.7.0): Zero-Nuke LRU Working Set Ceiling + Responsive I/O + Unclamped User RAM Caps + Per-Entity Isolated Pinning.";
         RECT rL1{ 26, 184, rc.right - 26, 204 };
         DrawTextW(mem, line1.c_str(), -1, &rL1, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
         std::wstring line2 = cs.active
@@ -3895,7 +4208,7 @@ void PaintWindow(HWND hwnd) {
                        : (L"   |   Direct Excluded: " + std::to_wstring(cs.excluded_direct_count) +
                           L"   |   Child-Inherited: " + std::to_wstring(cs.excluded_inherited_count))) +
                L"   |   OS/HID Shield: " + std::to_wstring(cs.os_critical_count) +
-               L"   |   Bypassed (PPL): " + std::to_wstring(cs.bypassed_ppl_count) +
+               L"   |   PPL Kernel-Blocked: " + std::to_wstring(cs.bypassed_ppl_count) + (cs.ppl_blocked_procs.empty() ? L"" : (L" (" + cs.ppl_blocked_procs + L")")) +
                L"   |   Hard-WS Sealed: " + std::to_wstring(cs.ws_throttled_count) +
                (actIso ? L"   |   Mode: ISOLATED" : (L"   |   ModFlush: " + std::to_wstring(cs.mod_flush_count) + L"   |   CompTrim: " + std::to_wstring(cs.comp_trim_count))))
             : L"Mutual Exclusion: Isolated Entity Cage activates ONLY when System-Wide Cage is inactive; System-Wide Cage cannot activate while Isolated Cage is active.";
@@ -3917,7 +4230,15 @@ void PaintWindow(HWND hwnd) {
             ? L"Isolated Target Entities (semicolon-separated exe names to cage EXCLUSIVELY; e.g. chrome.exe;Discord.exe — right-click any process in Tab 1 to add):"
             : L"Profile Exclusions (semicolon-separated; child processes inherit automatically; discrete tools like vgc.exe/vgtray.exe must be listed):");
         drawLbl(16, 430, 500, L"Auto-Trigger Processes (semicolon-separated exe names that auto-activate this profile):");
-        drawLbl(16, 484, 520, L"Built-In OS Critical Uncaged Shield Manifest (always exempt; never propagates exclusion to child apps):");
+        g.rcCageModeCard = RECT{ 782, 236, std::max(1090, rc.right - 16), 274 };
+        DrawCageModeSliderCard(mem, g.rcCageModeCard);
+        if (uiIso) {
+            drawLbl(16, 484, 540, L"Per-Entity Isolated Hard Limits (edit selected entity -> marks [PINNED] immune to global cap changes):");
+            drawLbl(560, 484, 58, L"RAM MB:");
+            drawLbl(686, 484, 48, L"CPU %:");
+        } else {
+            drawLbl(16, 484, 520, L"Built-In OS Critical Uncaged Shield Manifest (always exempt; never propagates exclusion to child apps):");
+        }
         SelectObject(mem, of8);
     }
 
@@ -4399,20 +4720,32 @@ void LayoutControls(HWND hwnd) {
     place(g.chkAutoClean,  w - 336, 15, 102, 24);
     place(g.btnQuickClean, w - 228, 10, 214, 34);
 
-    int tabX = 14;
-    int tabWidths[NUM_TABS] = { 166, 142, 98, 180, 174, 76, 128, 114, 134 };
-    int totalTabW = 0;
-    for (int i = 0; i < NUM_TABS; ++i) totalTabW += tabWidths[i];
-    int availTabW = std::max(400, w - 28 - (NUM_TABS - 1) * 6);
-    if (totalTabW > availTabW) {
-        double scale = static_cast<double>(availTabW) / static_cast<double>(totalTabW);
-        int usedT = 0;
-        for (int i = 0; i < NUM_TABS; ++i) {
-            tabWidths[i] = (i == NUM_TABS - 1) ? std::max(60, availTabW - usedT) : std::max(58, static_cast<int>(tabWidths[i] * scale));
-            usedT += tabWidths[i];
-        }
+    std::vector<int> visTabs;
+    if (g.cfg.cage_deployment_enabled) {
+        visTabs = { 8, 1, 2, 4, 5, 6, 7 };
+    } else {
+        visTabs = { 0, 1, 2, 3, 4, 5, 6, 7 };
     }
-    for (int i = 0; i < NUM_TABS; ++i) { place(g.btnTabs[i], tabX, 112, tabWidths[i], 32); tabX += tabWidths[i] + 6; }
+    int baseTabWidths[NUM_TABS] = { 174, 152, 108, 186, 178, 86, 138, 122, 176 };
+    int totalTabW = 0;
+    for (int ti : visTabs) totalTabW += baseTabWidths[ti];
+    int availTabW = std::max(400, w - 28 - static_cast<int>(visTabs.size() - 1) * 6);
+    int tabX = 14;
+    int usedT = 0;
+    double scale = (totalTabW > availTabW) ? (static_cast<double>(availTabW) / static_cast<double>(totalTabW)) : 1.0;
+    for (int i = 0; i < NUM_TABS; ++i) {
+        bool shown = (std::find(visTabs.begin(), visTabs.end(), i) != visTabs.end());
+        if (g.btnTabs[i]) ShowWindow(g.btnTabs[i], shown ? SW_SHOW : SW_HIDE);
+    }
+    for (size_t k = 0; k < visTabs.size(); ++k) {
+        int ti = visTabs[k];
+        int tw = (k + 1 == visTabs.size() && totalTabW > availTabW)
+            ? std::max(64, availTabW - usedT)
+            : std::max(64, static_cast<int>(baseTabWidths[ti] * scale));
+        place(g.btnTabs[ti], tabX, 112, tw, 32);
+        tabX += tw + 6;
+        usedT += tw;
+    }
 
     // Tab 0 (Memory Region Sub-Tabs: All | Monitored Process | Auto-clean)
     int rx = 506, rw = std::max(420, w - rx - 24), pw = (rw - 24) / 5;
@@ -4572,7 +4905,7 @@ void LayoutControls(HWND hwnd) {
     place(g.listLeakProcs, 14,                 leakTblY, leakSplit,              leakTblH);
     place(g.listLeakPools, 14 + leakSplit + 8, leakTblY, w - 28 - leakSplit - 8, leakTblH);
 
-    // Tab 8: Resource Cage Profiles (v9.6.3 — System-Wide + Isolated Entity Mode)
+    // Tab 8: Resource Cage Profiles (v9.7.0 — System-Wide + Isolated Entity Mode)
     place(g.comboCageProfile, 84,  240, 220, 220);
     place(g.btnCageToggle,    314, 240, 152, 28);
     place(g.btnCageSave,      474, 240, 102, 28);
@@ -4593,6 +4926,11 @@ void LayoutControls(HWND hwnd) {
     place(g.editCageTargets,  16,  396, std::max(300, w - 32), 26);
     place(g.editCageTrig,     16,  450, std::max(300, w - 32), 26);
     place(g.editCageManifest, 16,  504, std::max(300, w - 32), std::max(120, h - 532));
+    place(g.editIsoEntRam,    620, 480, 58,  22);
+    place(g.editIsoEntCpu,    736, 480, 48,  22);
+    place(g.btnIsoSetCustom,  792, 479, 152, 24);
+    place(g.btnIsoUnpin,      950, 479, 166, 24);
+    place(g.listIsoRules,     16,  508, std::max(300, w - 32), std::max(116, h - 536));
 
     if (hdwp) EndDeferWindowPos(hdwp);
     if (std::abs(w - g.last_layout_w) >= 2) {
@@ -4706,8 +5044,10 @@ void CreateUI(HWND hwnd) {
         g.excl_badge_icon = hExc ? ImageList_AddIcon(g.hProcIcons, hExc) : g.default_proc_icon;
         if (hMon) DestroyIcon(hMon);
         if (hExc) DestroyIcon(hExc);
-        g.hBmpMonMenu  = CreateFunctionMenuBitmap(false);
-        g.hBmpExclMenu = CreateFunctionMenuBitmap(true);
+        g.hBmpMonMenu     = CreateFunctionMenuBitmap(false);
+        g.hBmpExclMenu    = CreateFunctionMenuBitmap(true);
+        g.hBmpIsoCageMenu = CreateIsoCageMenuBitmap();
+        g.hBmpTrigMenu    = CreateTriggerMenuBitmap();
         ListView_SetImageList(g.listProcs, g.hProcIcons, LVSIL_SMALL);
     }
     g.hProcChkIcons = CreateDarkCheckboxImageList();
@@ -4885,7 +5225,7 @@ void CreateUI(HWND hwnd) {
         ListView_InsertColumn(g.listLeakPools, i, &c);
     }
 
-    // Tab 8: Resource Cage Profiles (v9.6.3)
+    // Tab 8: Resource Cage Profiles (v9.7.0)
     g.comboCageProfile = CreateWindowExW(0, L"COMBOBOX", L"", WS_CHILD | CBS_DROPDOWNLIST | WS_VSCROLL,
         0, 0, 200, 200, hwnd, reinterpret_cast<HMENU>(IDC_COMBO_CAGE_PROFILE), nullptr, nullptr);
     SetWindowTheme(g.comboCageProfile, L"DarkMode_CFD", nullptr);
@@ -4912,8 +5252,30 @@ void CreateUI(HWND hwnd) {
                                 ES_MULTILINE | ES_READONLY | WS_VSCROLL | ES_AUTOVSCROLL);
     setFont(g.editCageManifest, g.hFontMono);
 
+    g.editIsoEntRam   = mkEdit(L"512", IDC_EDIT_ISO_ENT_RAM, ES_NUMBER); setFont(g.editIsoEntRam, g.hFontNorm);
+    g.editIsoEntCpu   = mkEdit(L"15",  IDC_EDIT_ISO_ENT_CPU, ES_NUMBER); setFont(g.editIsoEntCpu, g.hFontNorm);
+    g.btnIsoSetCustom = mkBtn(L"Apply Custom (Pin)",   IDC_BTN_ISO_SET_CUSTOM, false);
+    g.btnIsoUnpin     = mkBtn(L"Unmark (Follow Global)", IDC_BTN_ISO_UNPIN,    false);
+    g.listIsoRules    = CreateWindowExW(0, WC_LISTVIEWW, L"", WS_CHILD | WS_BORDER | LVS_REPORT | LVS_SHOWSELALWAYS | LVS_SINGLESEL,
+                                        0, 0, 400, 140, hwnd, reinterpret_cast<HMENU>(IDC_LIST_ISO_RULES), nullptr, nullptr);
+    styleLV(g.listIsoRules, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_GRIDLINES);
+    {
+        const wchar_t* cols[4] = { L"Isolated Entity (.exe)", L"RAM Hard Cap", L"CPU Hard Cap", L"Custom Pin Status" };
+        int cw[4] = { 280, 150, 140, 240 };
+        for (int i = 0; i < 4; ++i) {
+            LVCOLUMNW c{}; c.mask = LVCF_TEXT | LVCF_WIDTH; c.pszText = const_cast<wchar_t*>(cols[i]); c.cx = cw[i];
+            ListView_InsertColumn(g.listIsoRules, i, &c);
+        }
+    }
+
+    g.op_mode_anim_pos   = g.cfg.cage_deployment_enabled ? 1.0f : 0.0f;
+    g.cage_ui_mode       = static_cast<CageMode>(std::clamp(g.cfg.active_cage_mode, 0, 1));
+    g.cage_mode_anim_pos = (g.cage_ui_mode == CageMode::ISOLATED_ENTITIES) ? 1.0f : 0.0f;
+    if (g.btnQuickClean) ShowWindow(g.btnQuickClean, g.cfg.cage_deployment_enabled ? SW_HIDE : SW_SHOW);
+    if (g.chkAutoClean)  ShowWindow(g.chkAutoClean,  g.cfg.cage_deployment_enabled ? SW_HIDE : SW_SHOW);
+
     UpdateCleanButtonLabels();
-    SwitchTab(0);
+    SwitchTab(g.cfg.cage_deployment_enabled ? 8 : 0);
 }
 
 struct StartupWarmupPayload { HardwareTelemetry hw; std::vector<ProcessItem> procs; };
@@ -5022,6 +5384,21 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             int relX = pt.x - g.rcAuthCard.left;
             int targetStage = (relX < cw / 3) ? 0 : ((relX < (2 * cw) / 3) ? 1 : 2);
             SwitchPermissionStage(targetStage);
+            return 0;
+        }
+        if (PtInRect(&g.rcOpModeCard, pt)) {
+            int mid = (g.rcOpModeCard.left + g.rcOpModeCard.right) / 2;
+            SetOperatingMode(pt.x >= mid, true);
+            return 0;
+        }
+        if (g.active_tab == 5 && PtInRect(&g.rcSettingsModeCard, pt)) {
+            int mid = (g.rcSettingsModeCard.left + g.rcSettingsModeCard.right) / 2;
+            SetOperatingMode(pt.x >= mid, true);
+            return 0;
+        }
+        if (g.active_tab == 8 && PtInRect(&g.rcCageModeCard, pt)) {
+            int mid = (g.rcCageModeCard.left + g.rcCageModeCard.right) / 2;
+            SwitchCageScopeMode((pt.x >= mid) ? CageMode::ISOLATED_ENTITIES : CageMode::SYSTEM_WIDE);
             return 0;
         }
         if (g.active_tab == 7 && g.listLeakProcs) {
@@ -5144,7 +5521,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
     case WM_SETCURSOR: {
         POINT pt{}; GetCursorPos(&pt); ScreenToClient(hwnd, &pt);
-        if (PtInRect(&g.rcAuthCard, pt)) { SetCursor(LoadCursorW(nullptr, IDC_HAND)); return TRUE; }
+        if (PtInRect(&g.rcAuthCard, pt) || PtInRect(&g.rcOpModeCard, pt)) { SetCursor(LoadCursorW(nullptr, IDC_HAND)); return TRUE; }
+        if (g.active_tab == 5 && PtInRect(&g.rcSettingsModeCard, pt)) { SetCursor(LoadCursorW(nullptr, IDC_HAND)); return TRUE; }
+        if (g.active_tab == 8 && PtInRect(&g.rcCageModeCard, pt)) { SetCursor(LoadCursorW(nullptr, IDC_HAND)); return TRUE; }
         if (g.active_tab == 1 && PtInRect(&g.rcIpBox, pt)) { SetCursor(LoadCursorW(nullptr, IDC_HAND)); return TRUE; }
         if (g.active_tab == 3 && PtInRect(&g.rcMonSliderCard, pt)) { SetCursor(LoadCursorW(nullptr, IDC_HAND)); return TRUE; }
         if (g.active_tab == 2) {
@@ -5197,6 +5576,19 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 g.mon_anim_pos += (monTarget - g.mon_anim_pos) * 0.25f;
                 if (std::fabs(g.mon_anim_pos - monTarget) <= 0.02f) g.mon_anim_pos = monTarget;
                 if (g.active_tab == 3) InvalidateRect(hwnd, &g.rcMonSliderCard, FALSE);
+            }
+            float opTarget = g.cfg.cage_deployment_enabled ? 1.0f : 0.0f;
+            if (std::fabs(g.op_mode_anim_pos - opTarget) > 0.01f) {
+                g.op_mode_anim_pos += (opTarget - g.op_mode_anim_pos) * 0.25f;
+                if (std::fabs(g.op_mode_anim_pos - opTarget) <= 0.02f) g.op_mode_anim_pos = opTarget;
+                InvalidateRect(hwnd, &g.rcOpModeCard, FALSE);
+                if (g.active_tab == 5) InvalidateRect(hwnd, &g.rcSettingsModeCard, FALSE);
+            }
+            float cmTarget = (g.cage_ui_mode == CageMode::ISOLATED_ENTITIES) ? 1.0f : 0.0f;
+            if (std::fabs(g.cage_mode_anim_pos - cmTarget) > 0.01f) {
+                g.cage_mode_anim_pos += (cmTarget - g.cage_mode_anim_pos) * 0.25f;
+                if (std::fabs(g.cage_mode_anim_pos - cmTarget) <= 0.02f) g.cage_mode_anim_pos = cmTarget;
+                if (g.active_tab == 8) InvalidateRect(hwnd, &g.rcCageModeCard, FALSE);
             }
             // Watchdog: if IP popup is visible, verify mouse is still inside rcIpBox & window is visible
             if (g.ip_popup_visible) {
@@ -5255,7 +5647,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
             // Apex #5 + v9.5.0 FIX (#35): Non-blocking background Memory Compression Store Auto-Governor
             // Never blocks the Win32 GUI main thread and never collides with active CleanMemory or BG_DRAIN.
-            if (g.cfg.comp_governor_enabled && !g.cleaning.load() && !g.bg_drain_active && !IsBgDrainActive() &&
+            if (!g.cfg.cage_deployment_enabled && g.cfg.comp_governor_enabled && !g.cleaning.load() && !g.bg_drain_active && !IsBgDrainActive() &&
                 !g.comp_gov_busy.load(std::memory_order_acquire) && !g.active_profile.pause_periodic_clean &&
                 (g.last_comp_gov_ms == 0 || (nowMs - g.last_comp_gov_ms) >= 15000ULL)) {
                 g.last_comp_gov_ms = nowMs;
@@ -5279,9 +5671,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 }
             }
 
-            // v9.6.3 Resource Cage background tick (500ms active enforcement / 1000ms standby, zero GUI-thread blocking)
+            // v9.7.0 Resource Cage background tick (500ms active enforcement / 1000ms standby, zero GUI-thread blocking)
             uint64_t cageIntervalMs = IsResourceCageActive() ? 500ULL : 1000ULL;
-            if (!g.cage_tick_busy.load(std::memory_order_acquire) &&
+            if (g.cfg.cage_deployment_enabled && !g.cage_tick_busy.load(std::memory_order_acquire) &&
                 (g.last_cage_tick_ms == 0 || (nowMs - g.last_cage_tick_ms) >= cageIntervalMs)) {
                 g.last_cage_tick_ms = nowMs;
                 bool expCage = false;
@@ -5440,7 +5832,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             if (!g.last_clean_was_manual && g.cfg.show_tray_balloon) {
                 std::wstring msgB = L"Freed " + FormatBytes(repCopy.phys_freed) + L" Physical RAM | Standby Purged: " +
                                     FormatBytes(repCopy.standby_freed) + L" (" + std::to_wstring(static_cast<int>(repCopy.total_ms)) + L" ms)";
-                UpdateTrayIcon(L"System Memory Manager v9.6.3", msgB);
+                UpdateTrayIcon(L"System Memory Manager v9.7.0", msgB);
             }
             if (g.last_clean_was_manual && g.cfg.show_manual_popup)
                 MessageBoxW(hwnd, text.c_str(), L"Clean Memory - Execution Report", MB_OK | MB_ICONINFORMATION);
@@ -5753,8 +6145,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 AppendMenuW(hMenu, MF_STRING, IDM_PROC_MONITOR,    L"Add to Monitored Auto-Clean (Path+Filename)");
                 AppendMenuW(hMenu, MF_STRING, IDM_PROC_EXCLUDE,    L"Add to Process(es) Excluded (Path+Filename)");
                 AppendMenuW(hMenu, MF_STRING, IDM_PROC_ISOLATED_CAGE, L"Add to Isolated Entity Cage Targets");
-                if (g.hBmpMonMenu)  SetMenuItemBitmaps(hMenu, IDM_PROC_MONITOR, MF_BYCOMMAND, g.hBmpMonMenu, g.hBmpMonMenu);
-                if (g.hBmpExclMenu) SetMenuItemBitmaps(hMenu, IDM_PROC_EXCLUDE, MF_BYCOMMAND, g.hBmpExclMenu, g.hBmpExclMenu);
+                AppendMenuW(hMenu, MF_STRING, IDM_PROC_CAGE_TRIGGER,  L"Add to Resource Cage Auto-Trigger");
+                if (g.hBmpMonMenu)     SetMenuItemBitmaps(hMenu, IDM_PROC_MONITOR,       MF_BYCOMMAND, g.hBmpMonMenu,     g.hBmpMonMenu);
+                if (g.hBmpExclMenu)    SetMenuItemBitmaps(hMenu, IDM_PROC_EXCLUDE,       MF_BYCOMMAND, g.hBmpExclMenu,    g.hBmpExclMenu);
+                if (g.hBmpIsoCageMenu) SetMenuItemBitmaps(hMenu, IDM_PROC_ISOLATED_CAGE, MF_BYCOMMAND, g.hBmpIsoCageMenu, g.hBmpIsoCageMenu);
+                if (g.hBmpTrigMenu)    SetMenuItemBitmaps(hMenu, IDM_PROC_CAGE_TRIGGER,  MF_BYCOMMAND, g.hBmpTrigMenu,    g.hBmpTrigMenu);
                 AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
                 AppendMenuW(hMenu, MF_STRING, IDM_PROC_SUSPEND,    L"Suspend (NtSuspendProcess)");
                 AppendMenuW(hMenu, MF_STRING, IDM_PROC_RESUME,     L"Resume (NtResumeProcess)");
@@ -6216,8 +6611,38 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                         }
                     }
                 }
+                SyncIsolatedRulesWithTargets(isoProf);
+                g.cfg.active_cage_mode        = static_cast<int>(CageMode::ISOLATED_ENTITIES);
+                g.cfg.active_cage_profile_idx = isoIdx;
+                g.cage_ui_mode                = CageMode::ISOLATED_ENTITIES;
                 SaveAppConfig(g.cfg);
-                SetStatusToast(L"Added " + std::to_wstring(added) + L" entity(s) to Isolated Entity Cage profile '" + isoProf.name + L"'.");
+                LoadSelectedCageProfileToUI();
+                SetStatusToast(L"Added " + std::to_wstring(added) + L" entity(s) to Isolated Entity Cage '" + isoProf.name + L"' (Isolated Cage focused & saved).");
+            }
+        }
+        else if (id == IDM_PROC_CAGE_TRIGGER) {
+            auto pids = GetSelectedPids(g.listProcs);
+            if (!pids.empty()) {
+                if (g.cfg.cage_profiles.empty()) g.cfg.cage_profiles.push_back(MakeDefaultGamingCageProfile());
+                int idx = std::clamp(g.cfg.active_cage_profile_idx, 0, static_cast<int>(g.cfg.cage_profiles.size()) - 1);
+                auto& prof = g.cfg.cage_profiles[static_cast<size_t>(idx)];
+                int added = 0;
+                for (DWORD pid : pids) {
+                    for (const auto& pr : g.processes) {
+                        if (pr.pid == pid && !pr.name.empty()) {
+                            if (prof.trigger_procs.find(pr.name) == std::wstring::npos) {
+                                if (!prof.trigger_procs.empty() && prof.trigger_procs.back() != L';') prof.trigger_procs += L";";
+                                prof.trigger_procs += pr.name;
+                                ++added;
+                            }
+                            break;
+                        }
+                    }
+                }
+                prof.auto_trigger = true;
+                SaveAppConfig(g.cfg);
+                LoadSelectedCageProfileToUI();
+                SetStatusToast(L"Added " + std::to_wstring(added) + L" entity(s) as Cage Auto-Trigger for '" + prof.name + L"' (Auto-Trigger enabled).");
             }
         }
         else if (id == IDM_PROC_SUSPEND)      { for (DWORD pid : GetSelectedPids(g.listProcs)) SuspendProcess(pid); }
@@ -6406,13 +6831,17 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             g.last_autoclean_ms     = GetTickCount64();
             ApplyRefreshTimer(hwnd);
             SaveAppConfig(g.cfg); UpdateTrayIcon(); SyncGlobalHotkey(hwnd);
-            MessageBoxW(hwnd, L"All settings saved to config.ini.", L"System Memory Manager v9.6.3", MB_OK | MB_ICONINFORMATION);
+            MessageBoxW(hwnd, L"All settings saved to config.ini.", L"System Memory Manager v9.7.0", MB_OK | MB_ICONINFORMATION);
         } else if (id == IDC_BTN_LOG_REFRESH) RefreshFilteredLogs();
         else if (id == IDC_BTN_LOG_CLEAR)     { ClearLogFile(); SetWindowTextW(g.editLogs, L"Log cleared."); }
         else if (id == IDC_COMBO_CAGE_PROFILE && HIWORD(wParam) == CBN_SELCHANGE) {
             int sel = static_cast<int>(SendMessageW(g.comboCageProfile, CB_GETCURSEL, 0, 0));
             if (sel >= 0 && sel < static_cast<int>(g.cfg.cage_profiles.size())) {
                 g.cfg.active_cage_profile_idx = sel;
+                if (sel >= 0 && sel < static_cast<int>(g.cfg.cage_profiles.size())) {
+                    g.cfg.active_cage_mode = static_cast<int>(g.cfg.cage_profiles[static_cast<size_t>(sel)].mode);
+                }
+                SaveAppConfig(g.cfg);
                 LoadSelectedCageProfileToUI();
             }
         } else if (id == IDC_CHK_CAGE_ECORE)    { g.cage_ui_ecore    = !g.cage_ui_ecore;    InvalidateRect(g.chkCageECore, nullptr, FALSE); }
@@ -6473,6 +6902,42 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 SaveAppConfig(g.cfg);
                 LoadSelectedCageProfileToUI();
                 SetStatusToast(L"Deleted Resource Cage profile '" + delName + L"'.");
+            }
+        } else if (id == IDC_BTN_ISO_SET_CUSTOM) {
+            if (!g.cfg.cage_profiles.empty() && g.listIsoRules) {
+                int sel = ListView_GetNextItem(g.listIsoRules, -1, LVNI_SELECTED);
+                int idx = std::clamp(g.cfg.active_cage_profile_idx, 0, static_cast<int>(g.cfg.cage_profiles.size()) - 1);
+                auto& p = g.cfg.cage_profiles[static_cast<size_t>(idx)];
+                SyncIsolatedRulesWithTargets(p);
+                if (sel >= 0 && sel < static_cast<int>(p.isolated_rules.size())) {
+                    wchar_t rb[32] = {}, cb[32] = {};
+                    GetWindowTextW(g.editIsoEntRam, rb, 31);
+                    GetWindowTextW(g.editIsoEntCpu, cb, 31);
+                    uint32_t rMb = std::max(1u, static_cast<uint32_t>(_wtoi(rb)));
+                    uint32_t cPct = std::clamp(static_cast<uint32_t>(_wtoi(cb)), 1u, 100u);
+                    std::wstring entName = p.isolated_rules[static_cast<size_t>(sel)].exe_name;
+                    SetIsolatedEntityCustomLimits(p, entName, rMb, cPct);
+                    SaveAppConfig(g.cfg);
+                    PopulateIsoRulesList();
+                    SetStatusToast(L"Pinned custom hard limit for " + entName + L": " + std::to_wstring(rMb) + L" MB RAM / " + std::to_wstring(cPct) + L"% CPU (immune to global cap edits).");
+                } else {
+                    SetStatusToast(L"Select an Isolated Entity row first to set custom RAM/CPU hard limits.");
+                }
+            }
+        } else if (id == IDC_BTN_ISO_UNPIN) {
+            if (!g.cfg.cage_profiles.empty() && g.listIsoRules) {
+                int sel = ListView_GetNextItem(g.listIsoRules, -1, LVNI_SELECTED);
+                int idx = std::clamp(g.cfg.active_cage_profile_idx, 0, static_cast<int>(g.cfg.cage_profiles.size()) - 1);
+                auto& p = g.cfg.cage_profiles[static_cast<size_t>(idx)];
+                if (sel >= 0 && sel < static_cast<int>(p.isolated_rules.size())) {
+                    std::wstring entName = p.isolated_rules[static_cast<size_t>(sel)].exe_name;
+                    ClearIsolatedEntityCustomMark(p, entName);
+                    SaveAppConfig(g.cfg);
+                    PopulateIsoRulesList();
+                    SetStatusToast(L"Removed custom mark from " + entName + L" — now follows global Isolated Cage limits.");
+                } else {
+                    SetStatusToast(L"Select a [PINNED] entity row first to remove its custom mark.");
+                }
             }
         } else if (id == IDC_BTN_CAGE_TOGGLE) {
             if (IsResourceCageActive()) {
@@ -6558,7 +7023,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         if (g.hTrayIcon)   DestroyIcon(g.hTrayIcon);
         if (g.hProcIcons)    { ImageList_Destroy(g.hProcIcons);    g.hProcIcons = nullptr; }
         if (g.hProcChkIcons) { ImageList_Destroy(g.hProcChkIcons); g.hProcChkIcons = nullptr; }
-        if (g.hBmpMonMenu)   { DeleteObject(g.hBmpMonMenu);        g.hBmpMonMenu = nullptr; }
+        if (g.hBmpMonMenu)     { DeleteObject(g.hBmpMonMenu);     g.hBmpMonMenu = nullptr; }
+        if (g.hBmpIsoCageMenu) { DeleteObject(g.hBmpIsoCageMenu); g.hBmpIsoCageMenu = nullptr; }
+        if (g.hBmpTrigMenu)    { DeleteObject(g.hBmpTrigMenu);    g.hBmpTrigMenu = nullptr; }
         if (g.hBmpExclMenu)  { DeleteObject(g.hBmpExclMenu);       g.hBmpExclMenu = nullptr; }
         if (g.hFontTitle)  DeleteObject(g.hFontTitle);
         if (g.hFontBold)   DeleteObject(g.hFontBold);
@@ -6642,7 +7109,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int nCmdSho
     HWND hwnd = CreateWindowExW(
         0,
         wc.lpszClassName,
-        L"System Memory Manager v9.6.3 - Pure C++23 Native Ring-0 Engine",
+        L"System Memory Manager v9.7.0 - Pure C++23 Native Ring-0 Engine",
         WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
         wx, wy, g.cfg.win_w, g.cfg.win_h,
         nullptr, nullptr, hInstance, nullptr

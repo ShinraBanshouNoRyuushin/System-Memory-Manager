@@ -171,7 +171,9 @@ AppConfig LoadAppConfig() {
         }
     }
 
-    // v9.6.0 Resource Cage Profiles
+    // v9.7.0 Operating Mode (Mode A = RAM Cleaning default, Mode B = RAM Caging) & Cage Scope Slider
+    c.cage_deployment_enabled = GetPrivateProfileIntW(L"ResourceCage", L"CageDeploymentEnabled", 0, path.c_str()) != 0;
+    c.active_cage_mode        = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"ResourceCage", L"ActiveCageMode", 0, path.c_str())), 0, 1);
     int cageCnt = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"ResourceCage", L"Count", 0, path.c_str())), 0, 32);
     c.active_cage_profile_idx = static_cast<int>(GetPrivateProfileIntW(L"ResourceCage", L"ActiveIndex", 0, path.c_str()));
     c.cage_profiles.clear();
@@ -182,8 +184,9 @@ AppConfig LoadAppConfig() {
         if (GetPrivateProfileStringW(sec.c_str(), L"Name", p.name.c_str(), buf, 256, path.c_str()) > 0) p.name = buf;
         int mVal                      = std::clamp(static_cast<int>(GetPrivateProfileIntW(sec.c_str(), L"Mode", 0, path.c_str())), 0, 1);
         p.mode                        = static_cast<CageMode>(mVal);
-        uint32_t minRamMb             = (p.mode == CageMode::ISOLATED_ENTITIES) ? 64u : 256u;
-        p.ram_hard_cap_mb             = std::clamp(static_cast<uint32_t>(GetPrivateProfileIntW(sec.c_str(), L"RamCapMb", static_cast<int>(p.ram_hard_cap_mb), path.c_str())), minRamMb, 262144u);
+        // v9.7.0 Point 9: Zero artificial lower or upper RAM cap limits — respect ANY user value >= 1 MB
+        int rawRamVal = static_cast<int>(GetPrivateProfileIntW(sec.c_str(), L"RamCapMb", static_cast<int>(p.ram_hard_cap_mb), path.c_str()));
+        p.ram_hard_cap_mb             = (rawRamVal > 0) ? static_cast<uint32_t>(rawRamVal) : 1u;
         p.cpu_hard_cap_pct            = std::clamp(static_cast<uint32_t>(GetPrivateProfileIntW(sec.c_str(), L"CpuCapPct", static_cast<int>(p.cpu_hard_cap_pct), path.c_str())), 1u, 100u);
         p.pin_to_ecores               = GetPrivateProfileIntW(sec.c_str(), L"PinECores", 1, path.c_str()) != 0;
         p.lower_priority_io           = GetPrivateProfileIntW(sec.c_str(), L"LowPrioIo", 1, path.c_str()) != 0;
@@ -197,6 +200,10 @@ AppConfig LoadAppConfig() {
         p.target_procs = buf;
         GetPrivateProfileStringW(sec.c_str(), L"TriggerProcs", p.trigger_procs.c_str(), buf, 4096, path.c_str());
         p.trigger_procs = buf;
+        buf[0] = L'\0';
+        GetPrivateProfileStringW(sec.c_str(), L"IsolatedRules", L"", buf, 4096, path.c_str());
+        p.isolated_rules = DeserializeIsolatedRules(buf);
+        SyncIsolatedRulesWithTargets(p);
         c.cage_profiles.push_back(std::move(p));
     }
     if (c.cage_profiles.empty()) {
@@ -307,6 +314,8 @@ void SaveAppConfig(const AppConfig& c) {
     }
 
     WritePrivateProfileSectionW(L"ResourceCage", L"\0\0", path.c_str());
+    putB(L"ResourceCage", L"CageDeploymentEnabled", c.cage_deployment_enabled);
+    putI(L"ResourceCage", L"ActiveCageMode", c.active_cage_mode);
     WritePrivateProfileStringW(L"ResourceCage", L"Count", std::to_wstring(c.cage_profiles.size()).c_str(), path.c_str());
     WritePrivateProfileStringW(L"ResourceCage", L"ActiveIndex", std::to_wstring(c.active_cage_profile_idx).c_str(), path.c_str());
     for (size_t i = 0; i < c.cage_profiles.size(); ++i) {
@@ -326,6 +335,7 @@ void SaveAppConfig(const AppConfig& c) {
         WritePrivateProfileStringW(sec.c_str(), L"ExcludedProcs", p.excluded_procs.c_str(), path.c_str());
         WritePrivateProfileStringW(sec.c_str(), L"TargetProcs", p.target_procs.c_str(), path.c_str());
         WritePrivateProfileStringW(sec.c_str(), L"TriggerProcs", p.trigger_procs.c_str(), path.c_str());
+        WritePrivateProfileStringW(sec.c_str(), L"IsolatedRules", SerializeIsolatedRules(p.isolated_rules).c_str(), path.c_str());
     }
 
     LogEvent(LogLevel::TRACE, L"CONFIG",

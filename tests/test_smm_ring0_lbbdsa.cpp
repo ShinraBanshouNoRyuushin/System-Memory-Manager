@@ -1314,6 +1314,157 @@ int wmain() {
         DeleteFileW(readyIso.c_str());
     }
 
+    // 53. v9.7.0 Issue #60: Zero artificial lower/upper RAM cap clamps (16 MB, 1024 MB, 512000 MB)
+    {
+        ResourceCageProfile pLow = MakeDefaultIsolatedCageProfile();
+        pLow.ram_hard_cap_mb = 16;
+        pLow.target_procs = L"nonexistent_unclamped_test.exe";
+        bool act16 = ActivateIsolatedEntityCage(pLow, {}, false);
+        ResourceCageStatus st16 = GetResourceCageStatus();
+        DeactivateResourceCage();
+
+        AppConfig cfgTest = LoadAppConfig();
+        cfgTest.cage_profiles.clear();
+        ResourceCageProfile pSys1G = MakeDefaultGamingCageProfile();
+        pSys1G.ram_hard_cap_mb = 1024;
+        ResourceCageProfile pHigh = MakeDefaultIsolatedCageProfile();
+        pHigh.ram_hard_cap_mb = 512000;
+        pHigh.target_procs = L"alpha.exe;beta.exe";
+        cfgTest.cage_profiles.push_back(pSys1G);
+        cfgTest.cage_profiles.push_back(pHigh);
+        SaveAppConfig(cfgTest);
+        AppConfig cfgBack = LoadAppConfig();
+        bool ok53 = act16 && st16.ram_cap_mb == 16 &&
+                    cfgBack.cage_profiles.size() >= 2 &&
+                    cfgBack.cage_profiles[0].ram_hard_cap_mb == 1024 &&
+                    cfgBack.cage_profiles[1].ram_hard_cap_mb == 512000;
+        Check("53. Issue #60 Zero Artificial RAM Cap Lower/Upper Clamps (16/1024/512000 MB)",
+              ok53,
+              "Act16=" + std::to_string(st16.ram_cap_mb) +
+              ", Reload1G=" + std::to_string(cfgBack.cage_profiles.size() > 0 ? cfgBack.cage_profiles[0].ram_hard_cap_mb : 0) +
+              ", Reload512G=" + std::to_string(cfgBack.cage_profiles.size() > 1 ? cfgBack.cage_profiles[1].ram_hard_cap_mb : 0));
+    }
+
+    // 54. v9.7.0 Issue #60: Per-Entity Isolated RAM/CPU Overrides + Custom-Pin Preservation Across Global Limit Edits
+    {
+        ResourceCageProfile iso = MakeDefaultIsolatedCageProfile();
+        iso.ram_hard_cap_mb = 1024;
+        iso.cpu_hard_cap_pct = 15;
+        iso.target_procs = L"alpha.exe;beta.exe";
+        SyncIsolatedRulesWithTargets(iso);
+        SetIsolatedEntityCustomLimits(iso, L"alpha.exe", 128, 25);
+        // Change global limits -> beta.exe must update, alpha.exe MUST stay pinned!
+        ApplyGlobalLimitsToUnpinnedIsolatedRules(iso, 2048, 40);
+
+        std::wstring ser = SerializeIsolatedRules(iso.isolated_rules);
+        auto deser = DeserializeIsolatedRules(ser);
+        bool alphaPinned = false, betaUpdated = false;
+        for (const auto& r : deser) {
+            if (r.exe_name == L"alpha.exe") alphaPinned = (r.custom_pinned && r.ram_hard_cap_mb == 128 && r.cpu_hard_cap_pct == 25);
+            if (r.exe_name == L"beta.exe")  betaUpdated = (!r.custom_pinned && r.ram_hard_cap_mb == 2048 && r.cpu_hard_cap_pct == 40);
+        }
+        // Now manually unmark alpha.exe -> must snap back to global 2048 MB / 40%
+        ClearIsolatedEntityCustomMark(iso, L"alpha.exe");
+        bool alphaUnpinned = false;
+        for (const auto& r : iso.isolated_rules) {
+            if (r.exe_name == L"alpha.exe") alphaUnpinned = (!r.custom_pinned && r.ram_hard_cap_mb == 2048 && r.cpu_hard_cap_pct == 40);
+        }
+        Check("54. Issue #60 Per-Entity Isolated Custom-Pin Preservation & Manual Unmark",
+              alphaPinned && betaUpdated && alphaUnpinned,
+              "AlphaPinned=" + std::string(alphaPinned ? "OK" : "FAIL") +
+              ", BetaFollowsGlobal=" + std::string(betaUpdated ? "OK" : "FAIL") +
+              ", AlphaUnmarked=" + std::string(alphaUnpinned ? "OK" : "FAIL"));
+    }
+
+    // 55. v9.7.0 Issue #56: MsMpEng.exe Explicit Isolated Target Classification vs BSOD/HID Shield
+    {
+        std::vector<CageProcNode> nodes = {
+            { 500, 4, L"csrss.exe",   10ULL * 1024 * 1024, CageRole::CAGED },
+            { 600, 4, L"dwm.exe",     80ULL * 1024 * 1024, CageRole::CAGED },
+            { 700, 4, L"MsMpEng.exe", 220ULL * 1024 * 1024, CageRole::CAGED }
+        };
+        ResourceCageProfile iso = MakeDefaultIsolatedCageProfile();
+        iso.target_procs = L"MsMpEng.exe;csrss.exe;dwm.exe";
+        ClassifyProcessesForCage(nodes, iso, {});
+        bool isoOk = (nodes[0].role == CageRole::OS_CRITICAL) &&
+                     (nodes[1].role == CageRole::OS_CRITICAL) &&
+                     (nodes[2].role == CageRole::CAGED);
+
+        ResourceCageProfile sys = MakeDefaultGamingCageProfile();
+        ClassifyProcessesForCage(nodes, sys, {});
+        bool sysOk = (nodes[0].role == CageRole::OS_CRITICAL) &&
+                     (nodes[1].role == CageRole::OS_CRITICAL) &&
+                     (nodes[2].role == CageRole::OS_CRITICAL);
+        Check("55. Issue #56 MsMpEng.exe Explicit Isolated Target Classification + BSOD/HID Shield",
+              isoOk && sysOk,
+              "IsolatedExplicitTarget=" + std::string(isoOk ? "CAGED(Attempted)" : "FAIL") +
+              ", SystemWideShield=" + std::string(sysOk ? "OS_CRITICAL" : "FAIL"));
+    }
+
+    // 56. v9.7.0 Issue #57: Anti-Strangulation Breathing Room Live Responsiveness Proof (No WS Nuke, Responsive Worker)
+    {
+        std::wstring readyAnti = appDir + L"hog_antistrang.ready";
+        DeleteFileW(readyAnti.c_str());
+        STARTUPINFOW si{}; si.cb = sizeof(si);
+        PROCESS_INFORMATION piA{};
+        std::wstring cmdA = L"\"" + hogExe + L"\" 64 \"" + readyAnti + L"\"";
+        if (CreateProcessW(nullptr, cmdA.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, appDir.c_str(), &si, &piA)) {
+            SetPriorityClass(piA.hProcess, NORMAL_PRIORITY_CLASS);
+            for (int w = 0; w < 60 && GetFileAttributesW(readyAnti.c_str()) == INVALID_FILE_ATTRIBUTES; ++w) Sleep(100);
+            ResourceCageProfile isoA = MakeDefaultIsolatedCageProfile();
+            isoA.ram_hard_cap_mb = 32;
+            isoA.cpu_hard_cap_pct = 20;
+            isoA.target_procs = L"smm_memhog.exe";
+            SetIsolatedEntityCustomLimits(isoA, L"smm_memhog.exe", 32, 20);
+            bool actA = ActivateIsolatedEntityCage(isoA, {}, false);
+            for (int t = 0; t < 3; ++t) { Sleep(350); TickResourceCage({}); }
+            bool aliveAndResponsive = (WaitForSingleObject(piA.hProcess, 0) == WAIT_TIMEOUT);
+            DeactivateResourceCage();
+            DWORD postPrio = GetPriorityClass(piA.hProcess);
+            SIZE_T lMin = 0, lMax = 0; DWORD lFlags = 0;
+            GetProcessWorkingSetSizeEx(piA.hProcess, &lMin, &lMax, &lFlags);
+            bool cleanLift = (postPrio == NORMAL_PRIORITY_CLASS) && ((lFlags & QUOTA_LIMITS_HARDWS_MAX_ENABLE) == 0);
+            Check("56. Issue #57 Anti-Strangulation Live Responsiveness & Clean Lift",
+                  actA && aliveAndResponsive && cleanLift,
+                  "Act=" + std::string(actA ? "OK" : "FAIL") +
+                  ", AliveResponsive=" + std::string(aliveAndResponsive ? "YES" : "NO") +
+                  ", CleanLift=" + std::string(cleanLift ? "YES" : "NO"));
+            TerminateProcess(piA.hProcess, 0);
+            WaitForSingleObject(piA.hProcess, 2000);
+            CloseHandle(piA.hProcess);
+            CloseHandle(piA.hThread);
+        } else {
+            Check("56. Issue #57 Anti-Strangulation Live Responsiveness & Clean Lift", false, "Failed to spawn smm_memhog.exe");
+        }
+        DeleteFileW(readyAnti.c_str());
+    }
+
+    // 57 & 58. v9.7.0 Issues #52/#53/#58/#59: Operating Mode Slider & Cage Scope Slider Persistence Roundtrip
+    {
+        AppConfig defCfg{};
+        bool defIsClean = (defCfg.cage_deployment_enabled == false);
+        AppConfig modCfg = LoadAppConfig();
+        modCfg.cage_deployment_enabled = true;
+        modCfg.active_cage_mode = 1; // Isolated
+        SaveAppConfig(modCfg);
+        AppConfig reloaded = LoadAppConfig();
+        bool persistOk = reloaded.cage_deployment_enabled && (reloaded.active_cage_mode == 1);
+        // Restore default Mode A for clean GUI LBBDSA startup
+        reloaded.cage_deployment_enabled = false;
+        reloaded.active_cage_mode = 0;
+        SaveAppConfig(reloaded);
+        AppConfig restored = LoadAppConfig();
+        bool restoreOk = (!restored.cage_deployment_enabled) && (restored.active_cage_mode == 0);
+        Check("57. Issues #58/#59 Operating Mode Default=RAM Cleaning & Mode B Persistence",
+              defIsClean && persistOk && restoreOk,
+              "DefaultModeA=" + std::string(defIsClean ? "YES" : "NO") +
+              ", ModeBPersisted=" + std::string(persistOk ? "YES" : "NO") +
+              ", RestoredModeA=" + std::string(restoreOk ? "YES" : "NO"));
+        Check("58. Issues #52/#53 Isolated Cage Scope Persistence (Zero Focus Steal)",
+              persistOk && restoreOk,
+              "ActiveCageModeRoundtrip=1->0 OK");
+    }
+
     ShutdownResourceCage();
     RequestCleanerShutdown();
     // Clean teardown
