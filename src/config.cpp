@@ -180,21 +180,28 @@ AppConfig LoadAppConfig() {
         ResourceCageProfile p = MakeDefaultGamingCageProfile();
         wchar_t buf[4096] = {};
         if (GetPrivateProfileStringW(sec.c_str(), L"Name", p.name.c_str(), buf, 256, path.c_str()) > 0) p.name = buf;
-        p.ram_hard_cap_mb             = std::clamp(static_cast<uint32_t>(GetPrivateProfileIntW(sec.c_str(), L"RamCapMb", static_cast<int>(p.ram_hard_cap_mb), path.c_str())), 256u, 262144u);
+        int mVal                      = std::clamp(static_cast<int>(GetPrivateProfileIntW(sec.c_str(), L"Mode", 0, path.c_str())), 0, 1);
+        p.mode                        = static_cast<CageMode>(mVal);
+        uint32_t minRamMb             = (p.mode == CageMode::ISOLATED_ENTITIES) ? 64u : 256u;
+        p.ram_hard_cap_mb             = std::clamp(static_cast<uint32_t>(GetPrivateProfileIntW(sec.c_str(), L"RamCapMb", static_cast<int>(p.ram_hard_cap_mb), path.c_str())), minRamMb, 262144u);
         p.cpu_hard_cap_pct            = std::clamp(static_cast<uint32_t>(GetPrivateProfileIntW(sec.c_str(), L"CpuCapPct", static_cast<int>(p.cpu_hard_cap_pct), path.c_str())), 1u, 100u);
         p.pin_to_ecores               = GetPrivateProfileIntW(sec.c_str(), L"PinECores", 1, path.c_str()) != 0;
         p.lower_priority_io           = GetPrivateProfileIntW(sec.c_str(), L"LowPrioIo", 1, path.c_str()) != 0;
         p.inherit_global_exclusions   = GetPrivateProfileIntW(sec.c_str(), L"InheritGlobal", 1, path.c_str()) != 0;
         p.include_kernel_pools_in_cap = GetPrivateProfileIntW(sec.c_str(), L"AggressiveOverheadDrain", 1, path.c_str()) != 0;
         p.auto_trigger                = GetPrivateProfileIntW(sec.c_str(), L"AutoTrigger", 0, path.c_str()) != 0;
+        p.include_target_children     = GetPrivateProfileIntW(sec.c_str(), L"IncludeTargetChildren", 1, path.c_str()) != 0;
         GetPrivateProfileStringW(sec.c_str(), L"ExcludedProcs", p.excluded_procs.c_str(), buf, 4096, path.c_str());
         p.excluded_procs = buf;
+        GetPrivateProfileStringW(sec.c_str(), L"TargetProcs", p.target_procs.c_str(), buf, 4096, path.c_str());
+        p.target_procs = buf;
         GetPrivateProfileStringW(sec.c_str(), L"TriggerProcs", p.trigger_procs.c_str(), buf, 4096, path.c_str());
         p.trigger_procs = buf;
         c.cage_profiles.push_back(std::move(p));
     }
     if (c.cage_profiles.empty()) {
         c.cage_profiles.push_back(MakeDefaultGamingCageProfile());
+        c.cage_profiles.push_back(MakeDefaultIsolatedCageProfile());
         c.active_cage_profile_idx = 0;
     }
     if (c.active_cage_profile_idx < 0 || c.active_cage_profile_idx >= static_cast<int>(c.cage_profiles.size())) {
@@ -307,6 +314,7 @@ void SaveAppConfig(const AppConfig& c) {
         std::wstring sec = L"CageProfile" + std::to_wstring(i);
         WritePrivateProfileSectionW(sec.c_str(), L"\0\0", path.c_str());
         WritePrivateProfileStringW(sec.c_str(), L"Name", p.name.c_str(), path.c_str());
+        WritePrivateProfileStringW(sec.c_str(), L"Mode", std::to_wstring(static_cast<int>(p.mode)).c_str(), path.c_str());
         WritePrivateProfileStringW(sec.c_str(), L"RamCapMb", std::to_wstring(p.ram_hard_cap_mb).c_str(), path.c_str());
         WritePrivateProfileStringW(sec.c_str(), L"CpuCapPct", std::to_wstring(p.cpu_hard_cap_pct).c_str(), path.c_str());
         putB(sec.c_str(), L"PinECores", p.pin_to_ecores);
@@ -314,7 +322,9 @@ void SaveAppConfig(const AppConfig& c) {
         putB(sec.c_str(), L"InheritGlobal", p.inherit_global_exclusions);
         putB(sec.c_str(), L"AggressiveOverheadDrain", p.include_kernel_pools_in_cap);
         putB(sec.c_str(), L"AutoTrigger", p.auto_trigger);
+        putB(sec.c_str(), L"IncludeTargetChildren", p.include_target_children);
         WritePrivateProfileStringW(sec.c_str(), L"ExcludedProcs", p.excluded_procs.c_str(), path.c_str());
+        WritePrivateProfileStringW(sec.c_str(), L"TargetProcs", p.target_procs.c_str(), path.c_str());
         WritePrivateProfileStringW(sec.c_str(), L"TriggerProcs", p.trigger_procs.c_str(), path.c_str());
     }
 

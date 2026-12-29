@@ -373,6 +373,7 @@ bool RunCompressionGovernorTick(uint32_t ws_threshold_mb = 512,
                                 double ratio_degrade_pct = 55.0,
                                 int64_t* freed_out = nullptr,
                                 CompressionStoreTelemetry* telem_out = nullptr);
+bool ForceTrimCompressionStoreForCage(uint32_t ws_threshold_mb = 64);
 
 // Centralized TRACE Logging & Utilities
 void SetActiveLogLevel(LogLevel lvl);
