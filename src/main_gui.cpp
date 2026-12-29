@@ -2511,7 +2511,7 @@ ResourceCageProfile ReadCageProfileFromUI() {
     if (g.editCageName && GetWindowTextW(g.editCageName, buf, 256) > 0) p.name = buf;
     uint32_t newRam = p.ram_hard_cap_mb;
     if (g.editCageRamMb && GetWindowTextW(g.editCageRamMb, buf, 32) > 0) {
-        long long v = _wtoll(buf);
+        long long v = std::wcstoll(buf, nullptr, 10);
         newRam = (v > 0) ? static_cast<uint32_t>(std::min<long long>(v, 0x7FFFFFFFLL)) : 1u;
     }
     uint32_t newCpu = p.cpu_hard_cap_pct;
@@ -4230,7 +4230,7 @@ void PaintWindow(HWND hwnd) {
             ? L"Isolated Target Entities (semicolon-separated exe names to cage EXCLUSIVELY; e.g. chrome.exe;Discord.exe — right-click any process in Tab 1 to add):"
             : L"Profile Exclusions (semicolon-separated; child processes inherit automatically; discrete tools like vgc.exe/vgtray.exe must be listed):");
         drawLbl(16, 430, 500, L"Auto-Trigger Processes (semicolon-separated exe names that auto-activate this profile):");
-        g.rcCageModeCard = RECT{ 782, 236, std::max(1090, rc.right - 16), 274 };
+        g.rcCageModeCard = RECT{ 782, 236, std::max<LONG>(1090L, rc.right - 16L), 274 };
         DrawCageModeSliderCard(mem, g.rcCageModeCard);
         if (uiIso) {
             drawLbl(16, 484, 540, L"Per-Entity Isolated Hard Limits (edit selected entity -> marks [PINNED] immune to global cap changes):");

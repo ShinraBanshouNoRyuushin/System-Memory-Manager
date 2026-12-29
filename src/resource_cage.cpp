@@ -183,7 +183,7 @@ void ApplyLowIoAndPagePriority(HANDLE hProc) {
         // is active, because synchronous hard page-fault reads from pagefile/disk would stall behind normal I/O
         // and freeze the process! Keep IoPriorityNormal (2) and gentle MEMORY_PRIORITY_BELOW_NORMAL (3).
         ULONG pagePrio = 3; // MEMORY_PRIORITY_BELOW_NORMAL (gentle, responsive)
-        pNtSetInfo(hProc, static_cast<ULONG>(ProcessPagePriority), &pagePrio, sizeof(pagePrio));
+        pNtSetInfo(hProc, static_cast<ULONG>(kProcessPagePriority), &pagePrio, sizeof(pagePrio));
     }
 }
 
