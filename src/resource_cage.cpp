@@ -22,6 +22,9 @@
 #ifndef JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP
 #define JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP 0x4
 #endif
+#ifndef QUOTA_LIMITS_HARDWS_MIN_ENABLE
+#define QUOTA_LIMITS_HARDWS_MIN_ENABLE 0x00000001
+#endif
 #ifndef QUOTA_LIMITS_HARDWS_MIN_DISABLE
 #define QUOTA_LIMITS_HARDWS_MIN_DISABLE 0x00000002
 #endif
@@ -99,8 +102,29 @@ bool                               g_cage_active       = false;
 bool                               g_cage_auto_triggered = false;
 ResourceCageProfile                g_active_cage_profile{};
 ResourceCageStatus                 g_cage_status{};
-std::unordered_set<DWORD>          g_assigned_job_pids;
-std::unordered_map<DWORD, uint64_t> g_throttled_ws_caps; // PID -> applied HARDWS_MAX bytes
+struct SavedProcState {
+    DWORD     orig_priority_class = NORMAL_PRIORITY_CLASS;
+    DWORD_PTR orig_affinity_mask  = 0;
+    SIZE_T    orig_ws_min         = 204800;   // 200 KB Windows default soft min
+    SIZE_T    orig_ws_max         = 1413120;  // ~1.38 MB Windows default soft max
+    DWORD     orig_ws_flags       = 0;
+    bool      ws_captured         = false;
+    bool      ws_modified         = false;
+    bool      priority_modified   = false;
+    bool      affinity_modified   = false;
+    bool      io_page_modified    = false;
+};
+
+struct RestoreTally {
+    size_t lifted_ws     = 0;
+    size_t restored_prio = 0;
+    size_t restored_aff  = 0;
+    size_t restored_io   = 0;
+};
+
+std::unordered_set<DWORD>                 g_assigned_job_pids;
+std::unordered_map<DWORD, uint64_t>       g_throttled_ws_caps; // PID -> applied HARDWS_MAX bytes
+std::unordered_map<DWORD, SavedProcState> g_saved_proc_states; // PID -> pre-cage state for 100% zero-linger restore
 uint64_t                           g_last_overhead_drain_ms = 0;
 uint64_t                           g_last_cage_log_ms       = 0;
 uint32_t                           g_mod_flush_count        = 0;
@@ -143,34 +167,108 @@ void ApplyLowIoAndPagePriority(HANDLE hProc) {
     fn(hProc, kProcessPagePriority, &memPrio, sizeof(memPrio));
 }
 
-void RestoreNormalIoAndPagePriority(HANDLE hProc) {
+bool RestoreNormalIoAndPagePriority(HANDLE hProc) {
     auto fn = ResolveNtSetInfoProc();
-    if (!fn || !hProc) return;
+    if (!fn || !hProc) return false;
     ULONG ioPrio = 2; // IoPriorityNormal
-    fn(hProc, kProcessIoPriority, &ioPrio, sizeof(ioPrio));
+    LONG st1 = fn(hProc, kProcessIoPriority, &ioPrio, sizeof(ioPrio));
     SmmMemoryPriorityInfo memPrio{ 5 }; // MEMORY_PRIORITY_NORMAL
-    fn(hProc, kProcessPagePriority, &memPrio, sizeof(memPrio));
+    LONG st2 = fn(hProc, kProcessPagePriority, &memPrio, sizeof(memPrio));
+    return (st1 >= 0) || (st2 >= 0);
 }
 
-void ReleaseAllHardWsCapsLocked() {
-    for (const auto& kv : g_throttled_ws_caps) {
-        HANDLE h = OpenProcess(PROCESS_SET_QUOTA | PROCESS_SET_INFORMATION, FALSE, kv.first);
-        if (!h) h = OpenProcess(PROCESS_SET_QUOTA, FALSE, kv.first);
-        if (h) {
-            SetProcessWorkingSetSizeEx(h, 0, 0, QUOTA_LIMITS_HARDWS_MAX_DISABLE);
-            RestoreNormalIoAndPagePriority(h);
-            CloseHandle(h);
+SavedProcState& CaptureOriginalProcStateLocked(DWORD pid) {
+    auto it = g_saved_proc_states.find(pid);
+    if (it != g_saved_proc_states.end()) return it->second;
+
+    SavedProcState st{};
+    HANDLE hQ = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!hQ) hQ = OpenProcess(PROCESS_QUERY_INFORMATION, FALSE, pid);
+    if (hQ) {
+        DWORD prio = GetPriorityClass(hQ);
+        if (prio != 0) st.orig_priority_class = prio;
+        DWORD_PTR procAff = 0, sysAff = 0;
+        if (GetProcessAffinityMask(hQ, &procAff, &sysAff) && procAff != 0) {
+            st.orig_affinity_mask = procAff;
+        }
+        SIZE_T wMin = 0, wMax = 0;
+        DWORD wFlags = 0;
+        if (GetProcessWorkingSetSizeEx(hQ, &wMin, &wMax, &wFlags)) {
+            st.orig_ws_min   = wMin;
+            st.orig_ws_max   = wMax;
+            st.orig_ws_flags = wFlags;
+            st.ws_captured   = true;
+        }
+        CloseHandle(hQ);
+    }
+    auto res = g_saved_proc_states.emplace(pid, st);
+    return res.first->second;
+}
+
+void RestoreSingleProcessState(DWORD pid, const SavedProcState& saved, DWORD_PTR sysAffMask, RestoreTally& tally) {
+    // 1. Lift HARDWS_MAX_ENABLE using valid non-zero soft limits (0,0 fails with ERROR_INVALID_PARAMETER on Windows!)
+    if (saved.ws_modified) {
+        HANDLE hQ = OpenProcess(PROCESS_SET_QUOTA | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+        if (!hQ) hQ = OpenProcess(PROCESS_SET_QUOTA, FALSE, pid);
+        if (hQ) {
+            constexpr SIZE_T kDefSoftMin = 204800ULL;   // 200 KB (>= 20-page OS floor)
+            constexpr SIZE_T kDefSoftMax = 1413120ULL;  // ~1.38 MB Windows default soft max
+            SIZE_T rMin = (saved.ws_captured && saved.orig_ws_min >= kDefSoftMin) ? saved.orig_ws_min : kDefSoftMin;
+            SIZE_T rMax = (saved.ws_captured && saved.orig_ws_max > rMin)
+                ? saved.orig_ws_max
+                : std::max<SIZE_T>(rMin * 4ULL, kDefSoftMax);
+            DWORD liftFlags = QUOTA_LIMITS_HARDWS_MAX_DISABLE | QUOTA_LIMITS_HARDWS_MIN_DISABLE;
+            BOOL okWs = SetProcessWorkingSetSizeEx(hQ, rMin, rMax, liftFlags);
+            if (!okWs) {
+                okWs = SetProcessWorkingSetSizeEx(hQ, kDefSoftMin, kDefSoftMax, QUOTA_LIMITS_HARDWS_MAX_DISABLE);
+            }
+            if (okWs) ++tally.lifted_ws;
+            CloseHandle(hQ);
         }
     }
+
+    // 2. Restore original PriorityClass, CPU Affinity (unpin from E-cores), and Normal I/O + Page Priority
+    if (saved.priority_modified || saved.affinity_modified || saved.io_page_modified) {
+        HANDLE hI = OpenProcess(PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+        if (!hI) hI = OpenProcess(PROCESS_SET_INFORMATION, FALSE, pid);
+        if (hI) {
+            if (saved.priority_modified) {
+                DWORD targetPrio = saved.orig_priority_class ? saved.orig_priority_class : NORMAL_PRIORITY_CLASS;
+                if (SetPriorityClass(hI, targetPrio)) ++tally.restored_prio;
+            }
+            if (saved.affinity_modified) {
+                DWORD_PTR targetAff = saved.orig_affinity_mask ? saved.orig_affinity_mask : sysAffMask;
+                if (targetAff != 0 && SetProcessAffinityMask(hI, targetAff)) ++tally.restored_aff;
+            }
+            if (saved.io_page_modified) {
+                if (RestoreNormalIoAndPagePriority(hI)) ++tally.restored_io;
+            }
+            CloseHandle(hI);
+        }
+    }
+}
+
+RestoreTally RestoreAllCagedProcessesLocked() {
+    RestoreTally tally{};
+    DWORD_PTR selfAff = 0, sysAff = 0;
+    GetProcessAffinityMask(GetCurrentProcess(), &selfAff, &sysAff);
+    for (const auto& kv : g_saved_proc_states) {
+        RestoreSingleProcessState(kv.first, kv.second, sysAff, tally);
+    }
     g_throttled_ws_caps.clear();
+    g_saved_proc_states.clear();
+    return tally;
 }
 
 void CloseSingleJob(HANDLE& hJob) {
     if (hJob) {
-        // Explicitly clear CPU rate control before closing handle so OS releases limits immediately
+        // Explicitly clear BOTH CPU rate control AND Extended Limits (Affinity/PriorityClass) BEFORE closing handle
         JOBOBJECT_CPU_RATE_CONTROL_INFORMATION clrCpu{};
         clrCpu.ControlFlags = 0;
         SetInformationJobObject(hJob, JobObjectCpuRateControlInformation, &clrCpu, sizeof(clrCpu));
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION clrExt{};
+        clrExt.BasicLimitInformation.LimitFlags = 0;
+        SetInformationJobObject(hJob, JobObjectExtendedLimitInformation, &clrExt, sizeof(clrExt));
         CloseHandle(hJob);
         hJob = nullptr;
     }
@@ -311,7 +409,7 @@ bool IsCriticalOsUncagedProcess(DWORD pid, const std::wstring& exe_name) {
 
 std::wstring FormatCriticalOsManifestText() {
     std::wostringstream oss;
-    oss << L"System Memory Manager v9.6.1 — OS Critical Uncaged Shield Manifest ("
+    oss << L"System Memory Manager v9.6.2 — OS Critical Uncaged Shield Manifest ("
         << GetCriticalOsUncagedManifest().size() << L" entries)\r\n"
         << L"These processes are ALWAYS exempt from CPU/RAM caging so Windows compositor, audio, input, and kernel services never stutter or deadlock.\r\n"
         << L"Note: OS Critical processes do NOT propagate exclusion to child apps they spawn (e.g., apps launched from explorer.exe are still caged).\r\n"
@@ -430,8 +528,8 @@ bool ActivateResourceCage(const ResourceCageProfile& profile,
 
     {
         std::lock_guard<std::mutex> lk(g_cage_mtx);
-        ReleaseAllHardWsCapsLocked();
         CloseCageJobLocked();
+        RestoreAllCagedProcessesLocked();
 
         HANDLE hJob = CreateJobObjectW(nullptr, nullptr);
         if (!hJob) {
@@ -532,19 +630,24 @@ bool ActivateResourceCage(const ResourceCageProfile& profile,
 
 void DeactivateResourceCage() {
     std::lock_guard<std::mutex> lk(g_cage_mtx);
-    if (!g_cage_active && !g_cage_job && !g_cage_job_cpu_only && g_throttled_ws_caps.empty()) return;
+    if (!g_cage_active && !g_cage_job && !g_cage_job_cpu_only &&
+        g_throttled_ws_caps.empty() && g_saved_proc_states.empty()) return;
     std::wstring pname = g_active_cage_profile.name;
-    size_t liftedWs = g_throttled_ws_caps.size();
     size_t releasedJob = g_assigned_job_pids.size();
-    ReleaseAllHardWsCapsLocked();
-    CloseCageJobLocked();
+    // Flip atomic flag immediately so any in-flight background tick aborts before overhead drain
     g_cage_active = false;
     g_cage_active_atomic.store(false, std::memory_order_release);
     g_cage_auto_triggered = false;
+    // CRITICAL ORDER: Clear & close Job Objects FIRST so Windows unblocks affinity/priority restoration!
+    CloseCageJobLocked();
+    RestoreTally tally = RestoreAllCagedProcessesLocked();
     g_cage_status = ResourceCageStatus{};
     LogEvent(LogLevel::INFO, L"CAGE",
              L"Resource Cage DEACTIVATED [" + pname + L"] | ReleasedJobProcs=" +
-             std::to_wstring(releasedJob) + L" | LiftedHardWsCaps=" + std::to_wstring(liftedWs));
+             std::to_wstring(releasedJob) + L" | LiftedHardWsCaps=" + std::to_wstring(tally.lifted_ws) +
+             L" | RestoredPriority=" + std::to_wstring(tally.restored_prio) +
+             L" | RestoredAffinity=" + std::to_wstring(tally.restored_aff) +
+             L" | RestoredIoPagePrio=" + std::to_wstring(tally.restored_io));
 }
 
 bool IsResourceCageActive() {
@@ -585,31 +688,18 @@ ResourceCageStatus TickResourceCage(const std::vector<ExcludedEntry>& global_exc
                 ++osCritCnt;
                 continue;
             }
-            if (n.role == CageRole::EXCLUDED_DIRECT) {
-                ++exclDirCnt;
+            if (n.role == CageRole::EXCLUDED_DIRECT || n.role == CageRole::EXCLUDED_INHERITED) {
+                if (n.role == CageRole::EXCLUDED_DIRECT) ++exclDirCnt;
+                else ++exclInhCnt;
                 exclRam += n.ws_bytes;
-                if (g_throttled_ws_caps.erase(n.pid) > 0) {
-                    HANDLE hLift = OpenProcess(PROCESS_SET_QUOTA | PROCESS_SET_INFORMATION, FALSE, n.pid);
-                    if (!hLift) hLift = OpenProcess(PROCESS_SET_QUOTA, FALSE, n.pid);
-                    if (hLift) {
-                        SetProcessWorkingSetSizeEx(hLift, 0, 0, QUOTA_LIMITS_HARDWS_MAX_DISABLE);
-                        RestoreNormalIoAndPagePriority(hLift);
-                        CloseHandle(hLift);
-                    }
-                }
-                continue;
-            }
-            if (n.role == CageRole::EXCLUDED_INHERITED) {
-                ++exclInhCnt;
-                exclRam += n.ws_bytes;
-                if (g_throttled_ws_caps.erase(n.pid) > 0) {
-                    HANDLE hLift = OpenProcess(PROCESS_SET_QUOTA | PROCESS_SET_INFORMATION, FALSE, n.pid);
-                    if (!hLift) hLift = OpenProcess(PROCESS_SET_QUOTA, FALSE, n.pid);
-                    if (hLift) {
-                        SetProcessWorkingSetSizeEx(hLift, 0, 0, QUOTA_LIMITS_HARDWS_MAX_DISABLE);
-                        RestoreNormalIoAndPagePriority(hLift);
-                        CloseHandle(hLift);
-                    }
+                g_throttled_ws_caps.erase(n.pid);
+                auto svIt = g_saved_proc_states.find(n.pid);
+                if (svIt != g_saved_proc_states.end()) {
+                    DWORD_PTR selfAff = 0, sysAff = 0;
+                    GetProcessAffinityMask(GetCurrentProcess(), &selfAff, &sysAff);
+                    RestoreTally dummyTally{};
+                    RestoreSingleProcessState(n.pid, svIt->second, sysAff, dummyTally);
+                    g_saved_proc_states.erase(svIt);
                 }
                 continue;
             }
@@ -617,21 +707,26 @@ ResourceCageStatus TickResourceCage(const std::vector<ExcludedEntry>& global_exc
             // Role == CAGED: NEVER skip from cagedRam/cagedList even if Job assignment or PROCESS_TERMINATE fails!
             liveCagedPids.insert(n.pid);
             if (g_assigned_job_pids.find(n.pid) == g_assigned_job_pids.end()) {
+                SavedProcState& savedSt = CaptureOriginalProcStateLocked(n.pid);
                 HANDLE hProc = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE | PROCESS_SET_INFORMATION, FALSE, n.pid);
                 if (hProc) {
-                    BOOL assigned = AssignProcessToJobObject(g_cage_job, hProc);
+                    BOOL assignedPrimary = AssignProcessToJobObject(g_cage_job, hProc);
+                    BOOL assigned = assignedPrimary;
                     if (!assigned && g_cage_job_cpu_only) {
                         // Fallback for sandboxed Chrome/Brave renderers already inside an inner Job Object
                         assigned = AssignProcessToJobObject(g_cage_job_cpu_only, hProc);
                     }
                     if (assigned) {
                         g_assigned_job_pids.insert(n.pid);
+                        if (assignedPrimary && g_cage_status.ecore_pinned) savedSt.affinity_modified = true;
+                        if (assignedPrimary && profCopy.lower_priority_io) savedSt.priority_modified = true;
                     } else if (GetLastError() == ERROR_ACCESS_DENIED) {
                         ++pplCnt;
                     }
                     if (profCopy.lower_priority_io) {
-                        SetPriorityClass(hProc, IDLE_PRIORITY_CLASS);
+                        if (SetPriorityClass(hProc, IDLE_PRIORITY_CLASS)) savedSt.priority_modified = true;
                         ApplyLowIoAndPagePriority(hProc);
+                        savedSt.io_page_modified = true;
                     }
                     CloseHandle(hProc);
                 } else {
@@ -640,8 +735,9 @@ ResourceCageStatus TickResourceCage(const std::vector<ExcludedEntry>& global_exc
                     HANDLE hInfo = OpenProcess(PROCESS_SET_INFORMATION, FALSE, n.pid);
                     if (hInfo) {
                         if (profCopy.lower_priority_io) {
-                            SetPriorityClass(hInfo, IDLE_PRIORITY_CLASS);
+                            if (SetPriorityClass(hInfo, IDLE_PRIORITY_CLASS)) savedSt.priority_modified = true;
                             ApplyLowIoAndPagePriority(hInfo);
+                            savedSt.io_page_modified = true;
                         }
                         CloseHandle(hInfo);
                     }
@@ -659,6 +755,10 @@ ResourceCageStatus TickResourceCage(const std::vector<ExcludedEntry>& global_exc
         }
         for (auto it = g_throttled_ws_caps.begin(); it != g_throttled_ws_caps.end(); ) {
             if (liveCagedPids.find(it->first) == liveCagedPids.end()) it = g_throttled_ws_caps.erase(it);
+            else ++it;
+        }
+        for (auto it = g_saved_proc_states.begin(); it != g_saved_proc_states.end(); ) {
+            if (liveCagedPids.find(it->first) == liveCagedPids.end()) it = g_saved_proc_states.erase(it);
             else ++it;
         }
 
@@ -704,7 +804,9 @@ ResourceCageStatus TickResourceCage(const std::vector<ExcludedEntry>& global_exc
                                      p->ws_bytes <= targetWs + 1024ULL * 1024ULL);
                 if (alreadyTight) continue;
 
+                SavedProcState& wsSt = CaptureOriginalProcStateLocked(p->pid);
                 if (ApplyHardWsBarrierToPid(p->pid, p->ws_bytes, targetWs, true)) {
+                    wsSt.ws_modified = true;
                     g_throttled_ws_caps[p->pid] = targetWs;
                     ++trimmedNow;
                 }
@@ -723,7 +825,9 @@ ResourceCageStatus TickResourceCage(const std::vector<ExcludedEntry>& global_exc
                     std::min(p->ws_bytes + burstAllowance, cagedBudgetBytes / 2ULL + kHardFloorBytes * 2ULL));
                 auto capIt = g_throttled_ws_caps.find(p->pid);
                 if (capIt == g_throttled_ws_caps.end() || capIt->second > maxAllowed + 4ULL * 1024ULL * 1024ULL) {
+                    SavedProcState& wsSt = CaptureOriginalProcStateLocked(p->pid);
                     if (ApplyHardWsBarrierToPid(p->pid, p->ws_bytes, maxAllowed, p->ws_bytes > maxAllowed)) {
+                        wsSt.ws_modified = true;
                         g_throttled_ws_caps[p->pid] = maxAllowed;
                         if (p->ws_bytes > maxAllowed) ++trimmedNow;
                     }
@@ -778,8 +882,8 @@ ResourceCageStatus TickResourceCage(const std::vector<ExcludedEntry>& global_exc
         }
     }
 
-    // 3. Execute Kernel Overhead Drain OUTSIDE the mutex (so UI/status queries never stall!)
-    if (triggerOverheadDrain) {
+    // 3. Execute Kernel Overhead Drain OUTSIDE the mutex (abort immediately if deactivated mid-tick!)
+    if (triggerOverheadDrain && g_cage_active_atomic.load(std::memory_order_acquire)) {
         bool didComp = false;
         bool didMod  = false;
         if (drainCompBytes > 64ULL * 1024ULL * 1024ULL) {

@@ -980,6 +980,98 @@ int wmain() {
               ", PreemptivelySealed=" + std::to_string(st47.ws_throttled_count));
     }
 
+    // 48. Issue #47 Verification: Zero-Linger Deactivation Proof (HARDWS_MAX, Priority, Affinity, IO & PagePriority Restored)
+    {
+        PROCESS_INFORMATION piLing{};
+        STARTUPINFOW siLing{};
+        siLing.cb = sizeof(siLing);
+        std::wstring readyLing = appDir + L"hog_linger.ready";
+        DeleteFileW(readyLing.c_str());
+        std::wstring cmdLing = L"\"" + appDir + L"smm_memhog.exe\" 160 \"" + readyLing + L"\"";
+        std::vector<wchar_t> cmdBuf(cmdLing.begin(), cmdLing.end());
+        cmdBuf.push_back(L'\0');
+        BOOL spawned = CreateProcessW(nullptr, cmdBuf.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, appDir.c_str(), &siLing, &piLing);
+        bool readyOk = false;
+        if (spawned) {
+            for (int w = 0; w < 60; ++w) {
+                if (GetFileAttributesW(readyLing.c_str()) != INVALID_FILE_ATTRIBUTES) { readyOk = true; break; }
+                Sleep(100);
+            }
+        }
+        if (spawned && readyOk) {
+            using PFN_NtQueryInformationProcess = LONG(NTAPI*)(HANDLE, ULONG, PVOID, ULONG, PULONG);
+            auto fnQ = reinterpret_cast<PFN_NtQueryInformationProcess>(
+                GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryInformationProcess"));
+
+            DWORD origPrio = GetPriorityClass(piLing.hProcess);
+            DWORD_PTR origAff = 0, sysAff = 0;
+            GetProcessAffinityMask(piLing.hProcess, &origAff, &sysAff);
+
+            ResourceCageProfile gp48 = MakeDefaultGamingCageProfile();
+            gp48.ram_hard_cap_mb = 256; // Force active HARDWS_MAX sealing & crushing
+            gp48.cpu_hard_cap_pct = 10;
+            gp48.lower_priority_io = true;
+            gp48.pin_to_ecores = true;
+            gp48.excluded_procs = L"";
+            gp48.inherit_global_exclusions = false;
+
+            ActivateResourceCage(gp48, {}, false);
+            Sleep(250);
+            TickResourceCage({});
+            Sleep(150);
+
+            SIZE_T actMin = 0, actMax = 0;
+            DWORD actWsFlags = 0;
+            GetProcessWorkingSetSizeEx(piLing.hProcess, &actMin, &actMax, &actWsFlags);
+            DWORD actPrio = GetPriorityClass(piLing.hProcess);
+
+            // Now DEACTIVATE and verify ZERO lingering effects!
+            DeactivateResourceCage();
+            Sleep(150);
+
+            SIZE_T postMin = 0, postMax = 0;
+            DWORD postWsFlags = 0;
+            GetProcessWorkingSetSizeEx(piLing.hProcess, &postMin, &postMax, &postWsFlags);
+            DWORD postPrio = GetPriorityClass(piLing.hProcess);
+            DWORD_PTR postAff = 0, postSysAff = 0;
+            GetProcessAffinityMask(piLing.hProcess, &postAff, &postSysAff);
+
+            ULONG postIoPrio = 99;
+            ULONG postPagePrio = 99;
+            if (fnQ) {
+                ULONG retL = 0;
+                fnQ(piLing.hProcess, 33, &postIoPrio, sizeof(postIoPrio), &retL);
+                fnQ(piLing.hProcess, 39, &postPagePrio, sizeof(postPagePrio), &retL);
+            }
+
+            constexpr DWORD kHardWsMaxFlag = 0x00000004;
+            bool wasCaged = ((actWsFlags & kHardWsMaxFlag) != 0) && (actPrio == IDLE_PRIORITY_CLASS);
+            bool zeroLinger = ((postWsFlags & kHardWsMaxFlag) == 0) &&
+                              (postPrio == origPrio) &&
+                              (postAff == origAff) &&
+                              (postIoPrio == 2) &&
+                              (postPagePrio == 5);
+            Check("48. Issue #47 Zero-Linger Deactivation (HARDWS_MAX, Priority, Affinity, IO & PagePriority Restored)",
+                  wasCaged && zeroLinger,
+                  "ActWsFlags=" + std::to_string(actWsFlags) +
+                  ", PostWsFlags=" + std::to_string(postWsFlags) +
+                  ", Prio=" + std::to_string(origPrio) + "->" + std::to_string(actPrio) + "->" + std::to_string(postPrio) +
+                  ", AffRestored=" + std::string(postAff == origAff ? "YES" : "NO") +
+                  ", PostIo=" + std::to_string(postIoPrio) +
+                  ", PostPage=" + std::to_string(postPagePrio));
+        } else {
+            Check("48. Issue #47 Zero-Linger Deactivation (HARDWS_MAX, Priority, Affinity, IO & PagePriority Restored)",
+                  false, "Failed to spawn smm_memhog.exe");
+        }
+        if (piLing.hProcess) {
+            TerminateProcess(piLing.hProcess, 0);
+            WaitForSingleObject(piLing.hProcess, 2000);
+            CloseHandle(piLing.hProcess);
+            CloseHandle(piLing.hThread);
+        }
+        DeleteFileW(readyLing.c_str());
+    }
+
     ShutdownResourceCage();
     RequestCleanerShutdown();
     // Clean teardown
