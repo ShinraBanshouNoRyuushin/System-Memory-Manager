@@ -1258,6 +1258,10 @@ int wmain() {
             }
         }
         if (spawned && readyOk) {
+            // Normalize spawned process to NORMAL_PRIORITY_CLASS (GitHub Actions runner may spawn at BELOW_NORMAL)
+            // so both downward throttling (NORMAL -> BELOW_NORMAL) and zero-linger restoration (BELOW_NORMAL -> NORMAL) are proven.
+            SetPriorityClass(piIso.hProcess, NORMAL_PRIORITY_CLASS);
+            DWORD origIsoPrio = GetPriorityClass(piIso.hProcess);
             ResourceCageProfile sysProf = MakeDefaultGamingCageProfile();
             bool isoActOk = ActivateIsolatedEntityCage(isoProf, {}, false);
             Sleep(200);
@@ -1276,7 +1280,8 @@ int wmain() {
             SIZE_T liftMin = 0, liftMax = 0;
             DWORD liftFlags = 0;
             GetProcessWorkingSetSizeEx(piIso.hProcess, &liftMin, &liftMax, &liftFlags);
-            bool isoZeroLinger = ((liftFlags & 0x00000004) == 0) && (GetPriorityClass(piIso.hProcess) == NORMAL_PRIORITY_CLASS);
+            DWORD liftPrio = GetPriorityClass(piIso.hProcess);
+            bool isoZeroLinger = ((liftFlags & 0x00000004) == 0) && (liftPrio == origIsoPrio);
 
             // Mutual Exclusion #2: Activate System-Wide now; Isolated MUST be rejected while System-Wide is active!
             bool sysActOk = ActivateSystemWideCage(sysProf, {}, false);
@@ -1293,6 +1298,8 @@ int wmain() {
                   ", SysBlocked=" + std::string(sysBlockedWhileIso ? "YES" : "NO") +
                   ", TargetCaged=" + std::string(targetCaged ? "YES" : "NO") +
                   ", ZeroLinger=" + std::string(isoZeroLinger ? "YES" : "NO") +
+                  " (Prio=" + std::to_string(origIsoPrio) + "->" + std::to_string(liftPrio) +
+                  ", LiftFlags=" + std::to_string(liftFlags) + ")" +
                   ", IsoBlocked=" + std::string(isoBlockedWhileSys ? "YES" : "NO"));
         } else {
             Check("52. Issue #51 Isolated Entity Cage & Bidirectional Mutual Exclusion",
