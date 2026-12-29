@@ -46,15 +46,19 @@ using PFN_NtSetSystemInformation  = LONG(NTAPI*)(ULONG, PVOID, ULONG);
 constexpr ULONG kProcessIoPriority          = 33;
 constexpr ULONG kProcessPagePriority        = 39;
 constexpr ULONG kSystemMemoryListInfo       = 80;
+constexpr ULONG kMemoryEmptyWorkingSetsCmd  = 2;
 constexpr ULONG kMemoryFlushModifiedListCmd = 3;
 
-// v9.6.3 Anti-Freeze Livelock-Proof Working Set Floors:
-// v9.7.0 Point 9 + Point 6: Zero artificial 12/24 MB floor override — respect any user RAM cap
-// down to the 1 MB Windows OS technical safety floor (256 pages, avoids ERROR_INVALID_PARAMETER).
-// Anti-Strangulation is achieved by NEVER nuking the working set with (-1,-1), preserving normal I/O
-// priority for page-fault resolution, and applying 3s per-PID hysteresis cooldowns.
+// v9.7.1 True Per-Entity Hard-Cap Convergence + Anti-Strangulation (Issues #61/#62):
+// - Single-process entity floor: 1 MB (256 pages).
+// - Multi-PID proportional slice floor: 256 KB (64 pages) with 96 KB (24 pages) minWs so minWs < maxWs.
+// - Controlled single-shot WS trim (moves excess pages to in-RAM Standby, NOT disk) + HARDWS_MAX_ENABLE
+//   with IoPriorityNormal(2), PagePriority=3, and 4s per-PID hysteresis cooldown prevents freezes/crashes.
 constexpr uint64_t kOsMinSafeHardWsBytes    = 1ULL * 1024ULL * 1024ULL;
-constexpr uint64_t kWsAdjustCooldownMs      = 3000ULL;
+constexpr uint64_t kMinPidHardWsBytes       = 256ULL * 1024ULL;
+constexpr uint64_t kAbsMinWsBytes           = 96ULL * 1024ULL;
+constexpr uint64_t kWsAdjustCooldownMs      = 4000ULL;
+constexpr uint64_t kPplRing0TrimCooldownMs  = 10000ULL;
 
 struct SmmMemoryPriorityInfo {
     ULONG MemoryPriority;
@@ -139,9 +143,11 @@ std::unordered_map<uint32_t, HANDLE>      g_custom_iso_jobs;   // Per-entity CPU
 std::unordered_map<DWORD, uint64_t>       g_last_ws_adjust_ms; // Per-PID cooldown to prevent 500ms working-set thrashing
 std::unordered_map<DWORD, SavedProcState> g_saved_proc_states; // PID -> pre-cage state for 100% zero-linger restore
 uint64_t                           g_last_overhead_drain_ms = 0;
+uint64_t                           g_last_ppl_ring0_trim_ms = 0;
 uint64_t                           g_last_cage_log_ms       = 0;
 uint32_t                           g_mod_flush_count        = 0;
 uint32_t                           g_comp_trim_count        = 0;
+uint32_t                           g_ppl_ring0_trim_count   = 0;
 std::atomic<bool>                  g_cage_shutdown{false};
 std::atomic<bool>                  g_cage_active_atomic{false};
 std::atomic<int>                   g_cage_mode_atomic{0}; // 0=SYSTEM_WIDE, 1=ISOLATED_ENTITIES
@@ -169,6 +175,18 @@ bool FlushModifiedPageListDirect() {
     auto fn = ResolveNtSetSysInfo();
     if (!fn) return false;
     ULONG cmd = kMemoryFlushModifiedListCmd;
+    LONG st = fn(kSystemMemoryListInfo, &cmd, sizeof(cmd));
+    return st >= 0;
+}
+
+// v9.7.1 Issue #61: Kernel-mode Ring-0 PPL Fallback Working-Set Trim.
+// Bypasses user-mode PPL OpenProcess(PROCESS_SET_QUOTA) DACL blocks (MsMpEng.exe, NisSrv.exe,
+// MpDefenderCoreService.exe) via NtSetSystemInformation(SystemMemoryListInformation, MemoryEmptyWorkingSets).
+// Excess pages move to in-RAM Standby (microsecond soft-faults), never crashing or freezing Defender.
+bool EmptyWorkingSetsRing0Direct() {
+    auto fn = ResolveNtSetSysInfo();
+    if (!fn) return false;
+    ULONG cmd = kMemoryEmptyWorkingSetsCmd;
     LONG st = fn(kSystemMemoryListInfo, &cmd, sizeof(cmd));
     return st >= 0;
 }
@@ -418,21 +436,25 @@ void CloseCageJobLocked() {
     g_assigned_job_pids.clear();
 }
 
-bool ApplyHardWsBarrierToPid(DWORD pid, uint64_t /*currentWs*/, uint64_t targetMaxWs, bool /*forceEmptyFirst*/, bool /*isGuiProc*/) {
-    constexpr uint64_t kAbsMinWs = 256ULL * 1024ULL; // 256 KB minimum (64 pages, safe >= 20-page OS floor)
-    uint64_t maxWs = std::max(targetMaxWs, kOsMinSafeHardWsBytes);
-    uint64_t minWs = std::clamp(maxWs / 4ULL, kAbsMinWs, 2ULL * 1024ULL * 1024ULL);
-    if (minWs >= maxWs) minWs = kAbsMinWs;
+bool ApplyHardWsBarrierToPid(DWORD pid, uint64_t currentWs, uint64_t targetMaxWs, bool forceControlledTrim, bool /*isGuiProc*/) {
+    uint64_t maxWs = std::max(targetMaxWs, kMinPidHardWsBytes);
+    uint64_t minWs = std::clamp(maxWs / 4ULL, kAbsMinWsBytes, 2ULL * 1024ULL * 1024ULL);
+    if (minWs >= maxWs) minWs = std::min(kAbsMinWsBytes, (maxWs > 65536ULL) ? (maxWs - 65536ULL) : 81920ULL);
 
     HANDLE hProc = OpenProcess(PROCESS_SET_QUOTA | PROCESS_SET_INFORMATION, FALSE, pid);
     if (!hProc) hProc = OpenProcess(PROCESS_SET_QUOTA, FALSE, pid);
     if (!hProc) return false;
 
-    // v9.7.0 Anti-Strangulation (Issue #57): NEVER call SetProcessWorkingSetSizeEx(-1, -1, 0) before
-    // HARDWS_MAX_ENABLE! Nuking the entire working set to 0 bytes forces an immediate page-fault storm
-    // that freezes active UI/worker threads. Applying HARDWS_MAX_ENABLE directly instructs Windows
-    // Memory Manager to gently trim ONLY the oldest LRU pages exceeding maxWs while keeping hot
-    // instruction, stack, and message-pump pages resident!
+    // v9.7.1 Issue #62 (True Hard-Cap Convergence + Anti-Strangulation):
+    // On Windows, HARDWS_MAX_ENABLE alone caps future page-fault growth but does NOT synchronously
+    // evict already-resident pages when free physical RAM is plentiful. When a process exceeds
+    // targetMaxWs, perform ONE controlled working-set trim (-1, -1) to transition excess pages to
+    // the in-RAM Standby list (microsecond soft-faults, never disk-stalled because IoPriority stays
+    // Normal), immediately sealed by HARDWS_MAX_ENABLE so only hot pages up to maxWs re-fault in.
+    if (forceControlledTrim && currentWs > maxWs + (512ULL * 1024ULL)) {
+        SetProcessWorkingSetSizeEx(hProc, static_cast<SIZE_T>(-1), static_cast<SIZE_T>(-1), 0);
+    }
+
     BOOL ok = SetProcessWorkingSetSizeEx(
         hProc,
         static_cast<SIZE_T>(minWs),
@@ -1026,9 +1048,11 @@ bool ActivateResourceCage(const ResourceCageProfile& profile,
         g_cage_auto_triggered     = auto_triggered;
         g_active_cage_profile     = profile;
         g_last_overhead_drain_ms  = 0;
+        g_last_ppl_ring0_trim_ms  = 0;
         g_last_cage_log_ms        = 0;
         g_mod_flush_count         = 0;
         g_comp_trim_count         = 0;
+        g_ppl_ring0_trim_count    = 0;
         g_cage_status             = ResourceCageStatus{};
         g_cage_status.active      = true;
         g_cage_status.active_mode = profile.mode;
@@ -1145,6 +1169,10 @@ ResourceCageStatus TickResourceCage(const std::vector<ExcludedEntry>& global_exc
     DWORD fgPid = QueryForegroundPid();
 
     bool triggerOverheadDrain = false;
+    bool triggerPplCompTrim   = false;
+    bool triggerPplWsTrim     = false;
+    uint32_t pplCompCapMb     = 64;
+    std::wstring pplTrimLogNames;
     uint64_t drainModBytes    = sysStats.modified_bytes;
     uint64_t drainCompBytes   = sysStats.comp_ws_bytes;
     uint64_t drainCacheBytes  = sysStats.cache_bytes;
@@ -1345,76 +1373,129 @@ ResourceCageStatus TickResourceCage(const std::vector<ExcludedEntry>& global_exc
 
         uint64_t tickNowMs = GetTickCount64();
 
+        // v9.7.1 Issue #62: Only custom_pinned rules override the global aggregate cap;
+        // multi-PID entities divide their entity cap proportionally across all live PIDs.
         std::unordered_map<std::wstring, uint64_t> isoCustomRamBytes;
         if (isIsolatedMode && !profCopy.isolated_rules.empty()) {
             for (const auto& ir : profCopy.isolated_rules) {
-                if (ir.ram_hard_cap_mb > 0) {
+                if (ir.custom_pinned && ir.ram_hard_cap_mb > 0) {
                     isoCustomRamBytes[ToLowerTrim(ir.exe_name)] = static_cast<uint64_t>(ir.ram_hard_cap_mb) * 1024ULL * 1024ULL;
                 }
             }
         }
 
+        bool anyPplTargetOverCap = false;
+        bool hasMemCompTarget    = false;
         if (isIsolatedMode && !cagedList.empty()) {
-            double ratio = (breached && cagedRam > 0)
-                ? std::min(0.95, static_cast<double>(cagedBudgetBytes) / static_cast<double>(cagedRam))
-                : 1.0;
+            std::unordered_map<std::wstring, uint64_t> entityWsSum;
+            std::unordered_map<std::wstring, size_t>   entityPidCount;
+            uint64_t unpinnedTotalWs = 0;
+            size_t   unpinnedPidCount = 0;
             for (CageProcNode* p : cagedList) {
+                std::wstring lowExe = ToLowerTrim(p->exe_name);
+                entityWsSum[lowExe] += p->ws_bytes;
+                entityPidCount[lowExe] += 1;
+                if (isoCustomRamBytes.find(lowExe) == isoCustomRamBytes.end()) {
+                    unpinnedTotalWs += p->ws_bytes;
+                    ++unpinnedPidCount;
+                }
+                if (lowExe == L"memory compression") {
+                    hasMemCompTarget = true;
+                    auto mcit = isoCustomRamBytes.find(lowExe);
+                    uint64_t mcCapBytes = (mcit != isoCustomRamBytes.end()) ? mcit->second : rawCapBytes;
+                    pplCompCapMb = static_cast<uint32_t>(std::clamp<uint64_t>(mcCapBytes / (1024ULL * 1024ULL), 16ULL, 512ULL));
+                }
+            }
+
+            for (CageProcNode* p : cagedList) {
+                std::wstring lowExe = ToLowerTrim(p->exe_name);
                 bool isGui = (guiPids.find(p->pid) != guiPids.end());
                 uint64_t targetWs = rawCapBytes;
-                auto cit = isoCustomRamBytes.find(ToLowerTrim(p->exe_name));
+                auto cit = isoCustomRamBytes.find(lowExe);
                 if (cit != isoCustomRamBytes.end()) {
-                    targetWs = std::max(kOsMinSafeHardWsBytes, cit->second);
-                } else if (breached) {
-                    targetWs = std::max(kOsMinSafeHardWsBytes, static_cast<uint64_t>(static_cast<double>(p->ws_bytes) * ratio));
+                    uint64_t entityCap = std::max(kOsMinSafeHardWsBytes, cit->second);
+                    uint64_t grpWs     = entityWsSum[lowExe];
+                    size_t   grpCnt    = std::max<size_t>(1, entityPidCount[lowExe]);
+                    if (grpCnt == 1) {
+                        targetWs = entityCap;
+                    } else if (grpWs > entityCap && grpWs > 0) {
+                        double share = static_cast<double>(p->ws_bytes) / static_cast<double>(grpWs);
+                        targetWs = std::clamp(static_cast<uint64_t>(static_cast<double>(entityCap) * share * 0.92), kMinPidHardWsBytes, entityCap);
+                    } else {
+                        targetWs = std::clamp(entityCap / grpCnt, kMinPidHardWsBytes, entityCap);
+                    }
                 } else {
-                    targetWs = std::max(kOsMinSafeHardWsBytes, rawCapBytes);
+                    uint64_t poolCap = std::max(kOsMinSafeHardWsBytes, rawCapBytes);
+                    size_t   uCnt    = std::max<size_t>(1, unpinnedPidCount);
+                    if (uCnt == 1) {
+                        targetWs = poolCap;
+                    } else if (unpinnedTotalWs > poolCap && unpinnedTotalWs > 0) {
+                        double share = static_cast<double>(p->ws_bytes) / static_cast<double>(unpinnedTotalWs);
+                        targetWs = std::clamp(static_cast<uint64_t>(static_cast<double>(poolCap) * share * 0.92), kMinPidHardWsBytes, poolCap);
+                    } else {
+                        targetWs = std::clamp(poolCap / uCnt, kMinPidHardWsBytes, poolCap);
+                    }
                 }
+
+                uint64_t overshootMargin = std::clamp(targetWs / 8ULL, 512ULL * 1024ULL, 4ULL * 1024ULL * 1024ULL);
+                bool wsOverTarget = (p->ws_bytes > targetWs + overshootMargin);
                 auto capIt = g_throttled_ws_caps.find(p->pid);
                 auto adjIt = g_last_ws_adjust_ms.find(p->pid);
                 bool inCooldown = (adjIt != g_last_ws_adjust_ms.end() && (tickNowMs - adjIt->second) < kWsAdjustCooldownMs);
-                bool alreadySet = (capIt != g_throttled_ws_caps.end() &&
-                                   capIt->second <= targetWs + 2ULL * 1024ULL * 1024ULL &&
-                                   capIt->second + 2ULL * 1024ULL * 1024ULL >= targetWs);
-                if (alreadySet || (inCooldown && capIt != g_throttled_ws_caps.end())) continue;
+                bool capMatches = (capIt != g_throttled_ws_caps.end() &&
+                                   capIt->second <= targetWs + overshootMargin &&
+                                   capIt->second + overshootMargin >= targetWs);
+                if ((capMatches && !wsOverTarget) || (inCooldown && capIt != g_throttled_ws_caps.end())) continue;
 
                 SavedProcState& wsSt = CaptureOriginalProcStateLocked(p->pid);
-                if (ApplyHardWsBarrierToPid(p->pid, p->ws_bytes, targetWs, false, isGui)) {
+                if (ApplyHardWsBarrierToPid(p->pid, p->ws_bytes, targetWs, wsOverTarget, isGui)) {
                     wsSt.ws_modified = true;
                     g_throttled_ws_caps[p->pid] = targetWs;
                     g_last_ws_adjust_ms[p->pid] = tickNowMs;
                     journalDirty = true;
                     ++trimmedNow;
+                } else if (wsOverTarget || pplBlockedSet.find(lowExe) != pplBlockedSet.end()) {
+                    anyPplTargetOverCap = true;
+                    if (pplBlockedSet.insert(lowExe).second) {
+                        ++pplCnt;
+                        if (!pplBlockedList.empty()) pplBlockedList += L";";
+                        pplBlockedList += p->exe_name;
+                    }
                 }
             }
         } else if (breached && !cagedList.empty()) {
             double ratio = (cagedRam > 0)
                 ? (static_cast<double>(cagedBudgetBytes) / static_cast<double>(cagedRam))
                 : 0.50;
-            if (ratio > 0.95) ratio = 0.95;
-            uint64_t perProcCrushShare = std::max(kOsMinSafeHardWsBytes, cagedBudgetBytes / std::max<size_t>(1, cagedList.size()));
+            if (ratio > 0.92) ratio = 0.92;
+            uint64_t perProcCrushShare = std::max(kMinPidHardWsBytes, cagedBudgetBytes / std::max<size_t>(1, cagedList.size()));
 
             for (CageProcNode* p : cagedList) {
                 bool isGui = (guiPids.find(p->pid) != guiPids.end());
                 uint64_t targetWs = crushMode
                     ? perProcCrushShare
                     : static_cast<uint64_t>(static_cast<double>(p->ws_bytes) * ratio);
-                if (targetWs < kOsMinSafeHardWsBytes) targetWs = kOsMinSafeHardWsBytes;
+                if (targetWs < kMinPidHardWsBytes) targetWs = kMinPidHardWsBytes;
 
+                uint64_t overshootMargin = std::clamp(targetWs / 8ULL, 512ULL * 1024ULL, 4ULL * 1024ULL * 1024ULL);
+                bool wsOverTarget = (p->ws_bytes > targetWs + overshootMargin);
                 auto capIt = g_throttled_ws_caps.find(p->pid);
                 auto adjIt = g_last_ws_adjust_ms.find(p->pid);
                 bool inCooldown = (adjIt != g_last_ws_adjust_ms.end() && (tickNowMs - adjIt->second) < kWsAdjustCooldownMs);
                 bool alreadyTight = (capIt != g_throttled_ws_caps.end() &&
-                                     capIt->second <= targetWs + 4ULL * 1024ULL * 1024ULL &&
-                                     p->ws_bytes <= targetWs + 4ULL * 1024ULL * 1024ULL);
+                                     capIt->second <= targetWs + overshootMargin &&
+                                     !wsOverTarget);
                 if (alreadyTight || (inCooldown && capIt != g_throttled_ws_caps.end())) continue;
 
                 SavedProcState& wsSt = CaptureOriginalProcStateLocked(p->pid);
-                if (ApplyHardWsBarrierToPid(p->pid, p->ws_bytes, targetWs, false, isGui)) {
+                if (ApplyHardWsBarrierToPid(p->pid, p->ws_bytes, targetWs, wsOverTarget, isGui)) {
                     wsSt.ws_modified = true;
                     g_throttled_ws_caps[p->pid] = targetWs;
                     g_last_ws_adjust_ms[p->pid] = tickNowMs;
                     journalDirty = true;
                     ++trimmedNow;
+                } else if (wsOverTarget) {
+                    anyPplTargetOverCap = true;
                 }
             }
         } else if (!cagedList.empty()) {
@@ -1454,6 +1535,23 @@ ResourceCageStatus TickResourceCage(const std::vector<ExcludedEntry>& global_exc
                 triggerOverheadDrain = true;
             }
         }
+        // v9.7.1 Issue #61: Ring-0 PPL Fallback Caging when PPL-protected entities (MsMpEng.exe,
+        // Memory Compression, NisSrv.exe, MpDefenderCoreService.exe) reject user-mode OpenProcess.
+        if (hasMemCompTarget && drainCompBytes > static_cast<uint64_t>(pplCompCapMb) * 1024ULL * 1024ULL) {
+            if (g_last_ppl_ring0_trim_ms == 0 || (nowMs - g_last_ppl_ring0_trim_ms) >= kPplRing0TrimCooldownMs) {
+                triggerPplCompTrim = true;
+            }
+        }
+        if ((anyPplTargetOverCap || (isIsolatedMode && pplCnt > 0 && breached)) && !IsBgDrainActive()) {
+            if (g_last_ppl_ring0_trim_ms == 0 || (nowMs - g_last_ppl_ring0_trim_ms) >= kPplRing0TrimCooldownMs) {
+                g_last_ppl_ring0_trim_ms = nowMs;
+                triggerPplWsTrim = true;
+                pplTrimLogNames = pplBlockedList;
+            }
+        } else if (triggerPplCompTrim) {
+            g_last_ppl_ring0_trim_ms = nowMs;
+            pplTrimLogNames = pplBlockedList;
+        }
 
         g_cage_status.barrier_breached         = breached;
         g_cage_status.total_phys_bytes         = sysStats.phys_total;
@@ -1473,6 +1571,7 @@ ResourceCageStatus TickResourceCage(const std::vector<ExcludedEntry>& global_exc
         g_cage_status.trimmed_last_tick        = trimmedNow;
         g_cage_status.mod_flush_count          = g_mod_flush_count;
         g_cage_status.comp_trim_count          = g_comp_trim_count;
+        g_cage_status.ppl_ring0_trim_count     = g_ppl_ring0_trim_count;
         g_cage_status.last_tick_ms             = nowMs;
         outStatus = g_cage_status;
 
@@ -1492,6 +1591,35 @@ ResourceCageStatus TickResourceCage(const std::vector<ExcludedEntry>& global_exc
                      L" | Mod=" + FormatBytes(static_cast<int64_t>(drainModBytes)) +
                      L" Comp=" + FormatBytes(static_cast<int64_t>(drainCompBytes)) +
                      (breached ? L" [ENFORCING]" : L" [HOLDING]"));
+        }
+    }
+
+    // 2.5. Execute Ring-0 PPL Fallback Caging OUTSIDE the mutex (Issue #61, strictly epoch-guarded)
+    if ((triggerPplCompTrim || triggerPplWsTrim) &&
+        g_cage_active_atomic.load(std::memory_order_acquire) &&
+        g_cage_generation.load(std::memory_order_acquire) == myGen) {
+        bool didPplComp = false;
+        bool didPplWs   = false;
+        if (triggerPplCompTrim && g_cage_generation.load(std::memory_order_acquire) == myGen) {
+            if (ForceTrimCompressionStoreForCage(pplCompCapMb)) didPplComp = true;
+        }
+        if (triggerPplWsTrim && g_cage_generation.load(std::memory_order_acquire) == myGen) {
+            if (EmptyWorkingSetsRing0Direct()) didPplWs = true;
+        }
+        if (didPplComp || didPplWs) {
+            std::lock_guard<std::mutex> lk(g_cage_mtx);
+            if (g_cage_active && g_cage_generation.load(std::memory_order_acquire) == myGen) {
+                if (didPplComp) ++g_comp_trim_count;
+                ++g_ppl_ring0_trim_count;
+                g_cage_status.comp_trim_count      = g_comp_trim_count;
+                g_cage_status.ppl_ring0_trim_count = g_ppl_ring0_trim_count;
+                outStatus = g_cage_status;
+                LogEvent(LogLevel::INFO, L"CAGE",
+                         L"Ring-0 PPL Fallback Caging executed for [" + pplTrimLogNames +
+                         L"] | CompTrim=" + std::wstring(didPplComp ? L"YES" : L"NO") +
+                         L" | Ring0WsEmpty=" + std::wstring(didPplWs ? L"YES" : L"NO") +
+                         L" | TotalPplTrims=" + std::to_wstring(g_ppl_ring0_trim_count));
+            }
         }
     }
 

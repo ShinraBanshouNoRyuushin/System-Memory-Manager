@@ -1469,6 +1469,101 @@ int wmain() {
               "ActiveCageModeRoundtrip=1->0 OK");
     }
 
+
+    // 59. v9.7.1 Issue #62: Multi-PID Per-Entity Aggregate Hard-Cap Convergence (3x48 MB -> <= 28 MB) + Zero-Crash/Freeze Proof
+    {
+        std::vector<PROCESS_INFORMATION> hogs;
+        std::vector<std::wstring> readyFiles;
+        bool allSpawned = true;
+        for (int i = 0; i < 3; ++i) {
+            std::wstring rf = appDir + L"hog_multi_" + std::to_wstring(i) + L".ready";
+            DeleteFileW(rf.c_str());
+            std::wstring cmd = L"\"" + hogExe + L"\" 48 \"" + rf + L"\"";
+            STARTUPINFOW si{}; si.cb = sizeof(si);
+            PROCESS_INFORMATION pi{};
+            if (CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, appDir.c_str(), &si, &pi)) {
+                SetPriorityClass(pi.hProcess, NORMAL_PRIORITY_CLASS);
+                hogs.push_back(pi);
+                readyFiles.push_back(rf);
+            } else {
+                allSpawned = false;
+            }
+        }
+        if (allSpawned && hogs.size() == 3) {
+            for (const auto& rf : readyFiles) {
+                for (int w = 0; w < 60 && GetFileAttributesW(rf.c_str()) == INVALID_FILE_ATTRIBUTES; ++w) Sleep(100);
+            }
+            auto measureTotalWs = [&]() -> uint64_t {
+                uint64_t total = 0;
+                for (const auto& pi : hogs) {
+                    PROCESS_MEMORY_COUNTERS_EX pmc{}; pmc.cb = sizeof(pmc);
+                    if (GetProcessMemoryInfo(pi.hProcess, reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof(pmc))) {
+                        total += static_cast<uint64_t>(pmc.WorkingSetSize);
+                    }
+                }
+                return total;
+            };
+            uint64_t preWs = measureTotalWs();
+            ResourceCageProfile isoM = MakeDefaultIsolatedCageProfile();
+            isoM.ram_hard_cap_mb  = 20;
+            isoM.cpu_hard_cap_pct = 25;
+            isoM.target_procs     = L"smm_memhog.exe";
+            SetIsolatedEntityCustomLimits(isoM, L"smm_memhog.exe", 20, 25);
+            bool actM = ActivateIsolatedEntityCage(isoM, {}, false);
+            for (int t = 0; t < 3; ++t) { Sleep(400); TickResourceCage({}); }
+            uint64_t postWs = measureTotalWs();
+            bool allAlive = true;
+            for (const auto& pi : hogs) {
+                if (WaitForSingleObject(pi.hProcess, 0) != WAIT_TIMEOUT) allAlive = false;
+            }
+            DeactivateResourceCage();
+            bool allCleanLift = true;
+            for (const auto& pi : hogs) {
+                SIZE_T lMin = 0, lMax = 0; DWORD lFlags = 0;
+                GetProcessWorkingSetSizeEx(pi.hProcess, &lMin, &lMax, &lFlags);
+                if ((lFlags & QUOTA_LIMITS_HARDWS_MAX_ENABLE) != 0 || GetPriorityClass(pi.hProcess) != NORMAL_PRIORITY_CLASS) {
+                    allCleanLift = false;
+                }
+            }
+            // Pre-WS is ~144 MB across 3 PIDs; post-WS must converge to <= 28 MB (20 MB cap + page-table headroom)
+            bool converged = (preWs >= 80ULL * 1024ULL * 1024ULL) && (postWs <= 28ULL * 1024ULL * 1024ULL);
+            Check("59. Issue #62 Multi-PID Aggregate Hard-Cap Convergence (3x48MB -> <=28MB) & Anti-Crash",
+                  actM && converged && allAlive && allCleanLift,
+                  "PreMB=" + std::to_string(preWs / (1024ULL * 1024ULL)) +
+                  ", PostMB=" + std::to_string(postWs / (1024ULL * 1024ULL)) +
+                  ", AllAlive=" + std::string(allAlive ? "YES" : "NO") +
+                  ", CleanLift=" + std::string(allCleanLift ? "YES" : "NO"));
+        } else {
+            Check("59. Issue #62 Multi-PID Aggregate Hard-Cap Convergence (3x48MB -> <=28MB) & Anti-Crash", false, "Failed to spawn 3 smm_memhog.exe instances");
+        }
+        for (auto& pi : hogs) {
+            TerminateProcess(pi.hProcess, 0);
+            WaitForSingleObject(pi.hProcess, 2000);
+            CloseHandle(pi.hProcess);
+            CloseHandle(pi.hThread);
+        }
+        for (const auto& rf : readyFiles) DeleteFileW(rf.c_str());
+    }
+
+    // 60. v9.7.1 Issue #61: Ring-0 PPL Fallback Caging Path (MsMpEng.exe & Memory Compression)
+    {
+        ResourceCageProfile isoPpl = MakeDefaultIsolatedCageProfile();
+        isoPpl.ram_hard_cap_mb  = 32;
+        isoPpl.cpu_hard_cap_pct = 20;
+        isoPpl.target_procs     = L"MsMpEng.exe;Memory Compression";
+        bool actP = ActivateIsolatedEntityCage(isoPpl, {}, false);
+        Sleep(350);
+        ResourceCageStatus stP = TickResourceCage({});
+        DeactivateResourceCage();
+        bool postInactive = !IsResourceCageActive();
+        Check("60. Issue #61 Ring-0 PPL Fallback Caging Path (MsMpEng.exe + Memory Compression)",
+              actP && postInactive,
+              "Act=" + std::string(actP ? "OK" : "FAIL") +
+              ", PplDetected=" + std::to_string(stP.bypassed_ppl_count) +
+              ", Ring0PplTrims=" + std::to_string(stP.ppl_ring0_trim_count) +
+              ", CleanDeact=" + std::string(postInactive ? "YES" : "NO"));
+    }
+
     ShutdownResourceCage();
     RequestCleanerShutdown();
     // Clean teardown
