@@ -193,7 +193,7 @@ constexpr int IDC_DIAG_BTN_COPY          = 1852;
 constexpr int IDC_DIAG_BTN_EXPORT        = 1853;
 constexpr int IDC_DIAG_BTN_CLOSE         = 1854;
 
-// Tab 8: Resource Cage Profiles (v9.7.1)
+// Tab 8: Resource Cage Profiles (v9.7.2)
 constexpr int IDC_COMBO_CAGE_PROFILE     = 1901;
 constexpr int IDC_BTN_CAGE_TOGGLE        = 1902;
 constexpr int IDC_BTN_CAGE_SAVE          = 1903;
@@ -520,7 +520,7 @@ struct AppState {
     uint64_t last_profile_eval_ms = 0;
     uint64_t last_comp_gov_ms     = 0;
 
-    // Tab 8: Resource Cage Profiles (v9.7.1)
+    // Tab 8: Resource Cage Profiles (v9.7.2)
     HWND comboCageProfile = nullptr;
     HWND btnCageToggle    = nullptr;
     HWND btnCageSave      = nullptr;
@@ -770,7 +770,7 @@ void UpdateTrayIcon(const std::wstring& balloonTitle = L"", const std::wstring& 
     g.nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     g.nid.uCallbackMessage = WM_TRAYICON; g.nid.hIcon = g.hTrayIcon;
 
-    std::wstring tip = L"System Memory Manager v9.7.1 | RAM: " + FormatPercent(g.stats.phys_pct) +
+    std::wstring tip = L"System Memory Manager v9.7.2 | RAM: " + FormatPercent(g.stats.phys_pct) +
                        L" (" + FormatBytes(static_cast<int64_t>(g.stats.phys_avail)) + L" Free)";
     wcsncpy(g.nid.szTip, tip.c_str(), 127); g.nid.szTip[127] = L'\0';
 
@@ -4066,7 +4066,7 @@ void PaintWindow(HWND hwnd) {
     HGDIOBJ of = SelectObject(mem, g.hFontTitle);
     SetTextColor(mem, g.cfg.cage_deployment_enabled ? RGB(216, 180, 254) : COL_BLUE_LT);
     RECT rTitle{ 14, 12, 282, 40 };
-    DrawTextW(mem, g.cfg.cage_deployment_enabled ? L"System Memory Manager v9.7.1 [CAGE]" : L"System Memory Manager v9.7.1", -1, &rTitle, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
+    DrawTextW(mem, g.cfg.cage_deployment_enabled ? L"System Memory Manager v9.7.2 [CAGE]" : L"System Memory Manager v9.7.2", -1, &rTitle, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
 
     g.rcAuthPill = (rc.right < 1180) ? RECT{ 232, 13, 386, 39 } : RECT{ 286, 13, 448, 39 };
     COLORREF pillBg, pillBr, pillFg; std::wstring pillTxt;
@@ -4199,7 +4199,7 @@ void PaintWindow(HWND hwnd) {
                    L", Overhead: " + FormatBytes(static_cast<int64_t>(cs.overhead_bytes)) +
                    L", Excl: " + FormatBytes(static_cast<int64_t>(cs.excluded_ram_bytes)) +
                    L")   |   CPU Hard Cap: " + std::to_wstring(cs.cpu_cap_pct) + L"% (JobRate=" + std::to_wstring(cs.verified_job_cpu_rate) + L")"))
-            : L"Anti-Strangulation Engine (v9.7.1): Per-Entity Hard-Cap Convergence + Ring-0 PPL Fallback Caging + Responsive I/O + Per-Entity Isolated Pinning.";
+            : L"Anti-Strangulation Engine (v9.7.2): Per-Entity Hard-Cap Convergence + Ring-0 PPL Fallback Caging + Responsive I/O + Per-Entity Isolated Pinning.";
         RECT rL1{ 26, 184, rc.right - 26, 204 };
         DrawTextW(mem, line1.c_str(), -1, &rL1, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
         std::wstring line2 = cs.active
@@ -4905,7 +4905,7 @@ void LayoutControls(HWND hwnd) {
     place(g.listLeakProcs, 14,                 leakTblY, leakSplit,              leakTblH);
     place(g.listLeakPools, 14 + leakSplit + 8, leakTblY, w - 28 - leakSplit - 8, leakTblH);
 
-    // Tab 8: Resource Cage Profiles (v9.7.1 — System-Wide + Isolated Entity Mode)
+    // Tab 8: Resource Cage Profiles (v9.7.2 — System-Wide + Isolated Entity Mode)
     place(g.comboCageProfile, 84,  240, 220, 220);
     place(g.btnCageToggle,    314, 240, 152, 28);
     place(g.btnCageSave,      474, 240, 102, 28);
@@ -5225,7 +5225,7 @@ void CreateUI(HWND hwnd) {
         ListView_InsertColumn(g.listLeakPools, i, &c);
     }
 
-    // Tab 8: Resource Cage Profiles (v9.7.1)
+    // Tab 8: Resource Cage Profiles (v9.7.2)
     g.comboCageProfile = CreateWindowExW(0, L"COMBOBOX", L"", WS_CHILD | CBS_DROPDOWNLIST | WS_VSCROLL,
         0, 0, 200, 200, hwnd, reinterpret_cast<HMENU>(IDC_COMBO_CAGE_PROFILE), nullptr, nullptr);
     SetWindowTheme(g.comboCageProfile, L"DarkMode_CFD", nullptr);
@@ -5671,7 +5671,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 }
             }
 
-            // v9.7.1 Resource Cage background tick (500ms active enforcement / 1000ms standby, zero GUI-thread blocking)
+            // v9.7.2 Resource Cage background tick (500ms active enforcement / 1000ms standby, zero GUI-thread blocking)
             uint64_t cageIntervalMs = IsResourceCageActive() ? 500ULL : 1000ULL;
             if (g.cfg.cage_deployment_enabled && !g.cage_tick_busy.load(std::memory_order_acquire) &&
                 (g.last_cage_tick_ms == 0 || (nowMs - g.last_cage_tick_ms) >= cageIntervalMs)) {
@@ -5832,7 +5832,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             if (!g.last_clean_was_manual && g.cfg.show_tray_balloon) {
                 std::wstring msgB = L"Freed " + FormatBytes(repCopy.phys_freed) + L" Physical RAM | Standby Purged: " +
                                     FormatBytes(repCopy.standby_freed) + L" (" + std::to_wstring(static_cast<int>(repCopy.total_ms)) + L" ms)";
-                UpdateTrayIcon(L"System Memory Manager v9.7.1", msgB);
+                UpdateTrayIcon(L"System Memory Manager v9.7.2", msgB);
             }
             if (g.last_clean_was_manual && g.cfg.show_manual_popup)
                 MessageBoxW(hwnd, text.c_str(), L"Clean Memory - Execution Report", MB_OK | MB_ICONINFORMATION);
@@ -6831,7 +6831,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             g.last_autoclean_ms     = GetTickCount64();
             ApplyRefreshTimer(hwnd);
             SaveAppConfig(g.cfg); UpdateTrayIcon(); SyncGlobalHotkey(hwnd);
-            MessageBoxW(hwnd, L"All settings saved to config.ini.", L"System Memory Manager v9.7.1", MB_OK | MB_ICONINFORMATION);
+            MessageBoxW(hwnd, L"All settings saved to config.ini.", L"System Memory Manager v9.7.2", MB_OK | MB_ICONINFORMATION);
         } else if (id == IDC_BTN_LOG_REFRESH) RefreshFilteredLogs();
         else if (id == IDC_BTN_LOG_CLEAR)     { ClearLogFile(); SetWindowTextW(g.editLogs, L"Log cleared."); }
         else if (id == IDC_COMBO_CAGE_PROFILE && HIWORD(wParam) == CBN_SELCHANGE) {
@@ -7109,7 +7109,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int nCmdSho
     HWND hwnd = CreateWindowExW(
         0,
         wc.lpszClassName,
-        L"System Memory Manager v9.7.1 - Pure C++23 Native Ring-0 Engine",
+        L"System Memory Manager v9.7.2 - Pure C++23 Native Ring-0 Engine",
         WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
         wx, wy, g.cfg.win_w, g.cfg.win_h,
         nullptr, nullptr, hInstance, nullptr

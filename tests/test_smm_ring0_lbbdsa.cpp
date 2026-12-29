@@ -1564,6 +1564,79 @@ int wmain() {
               ", CleanDeact=" + std::string(postInactive ? "YES" : "NO"));
     }
 
+    // 61. v9.7.2 Issue #63: Immediate 4-Stage Post-Cage RAM Drain in Isolated Mode (ModFlush + StandbyPurge)
+    {
+        std::wstring rfDrain = appDir + L"hog_drain61.ready";
+        DeleteFileW(rfDrain.c_str());
+        STARTUPINFOW si{}; si.cb = sizeof(si);
+        PROCESS_INFORMATION piD{};
+        std::wstring cmdD = L"\"" + hogExe + L"\" 96 \"" + rfDrain + L"\"";
+        if (CreateProcessW(nullptr, cmdD.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, appDir.c_str(), &si, &piD)) {
+            SetPriorityClass(piD.hProcess, NORMAL_PRIORITY_CLASS);
+            for (int w = 0; w < 60 && GetFileAttributesW(rfDrain.c_str()) == INVALID_FILE_ATTRIBUTES; ++w) Sleep(100);
+            ResourceCageProfile isoD = MakeDefaultIsolatedCageProfile();
+            isoD.ram_hard_cap_mb  = 20;
+            isoD.cpu_hard_cap_pct = 25;
+            isoD.target_procs     = L"smm_memhog.exe";
+            SetIsolatedEntityCustomLimits(isoD, L"smm_memhog.exe", 20, 25);
+            bool actD = ActivateIsolatedEntityCage(isoD, {}, false);
+            Sleep(300);
+            ResourceCageStatus stD = TickResourceCage({});
+            DeactivateResourceCage();
+            bool drained = (stD.mod_flush_count >= 1) && (stD.standby_purge_count >= 1);
+            bool cleanDeact = !IsResourceCageActive();
+            Check("61. Issue #63 Immediate 4-Stage Post-Cage RAM Drain in Isolated Mode",
+                  actD && drained && cleanDeact,
+                  "Act=" + std::string(actD ? "OK" : "FAIL") +
+                  ", ModFlushes=" + std::to_string(stD.mod_flush_count) +
+                  ", CompTrims=" + std::to_string(stD.comp_trim_count) +
+                  ", StandbyPurges=" + std::to_string(stD.standby_purge_count) +
+                  ", CleanDeact=" + std::string(cleanDeact ? "YES" : "NO"));
+            TerminateProcess(piD.hProcess, 0);
+            WaitForSingleObject(piD.hProcess, 2000);
+            CloseHandle(piD.hProcess);
+            CloseHandle(piD.hThread);
+        } else {
+            Check("61. Issue #63 Immediate 4-Stage Post-Cage RAM Drain in Isolated Mode", false, "Failed to spawn smm_memhog.exe");
+        }
+        DeleteFileW(rfDrain.c_str());
+    }
+
+    // 62. v9.7.2 Issue #64: Zero False-Positive PPL Tagging on Normal Procs + True PPL Drain Cadence
+    {
+        std::wstring rfPpl = appDir + L"hog_ppl62.ready";
+        DeleteFileW(rfPpl.c_str());
+        STARTUPINFOW si{}; si.cb = sizeof(si);
+        PROCESS_INFORMATION piP{};
+        std::wstring cmdP = L"\"" + hogExe + L"\" 48 \"" + rfPpl + L"\"";
+        if (CreateProcessW(nullptr, cmdP.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, appDir.c_str(), &si, &piP)) {
+            SetPriorityClass(piP.hProcess, NORMAL_PRIORITY_CLASS);
+            for (int w = 0; w < 60 && GetFileAttributesW(rfPpl.c_str()) == INVALID_FILE_ATTRIBUTES; ++w) Sleep(100);
+            ResourceCageProfile isoClean = MakeDefaultIsolatedCageProfile();
+            isoClean.ram_hard_cap_mb  = 20;
+            isoClean.cpu_hard_cap_pct = 25;
+            isoClean.target_procs     = L"smm_memhog.exe";
+            bool actC = ActivateIsolatedEntityCage(isoClean, {}, false);
+            Sleep(250);
+            ResourceCageStatus stC = TickResourceCage({});
+            DeactivateResourceCage();
+            bool zeroFalsePpl = (stC.bypassed_ppl_count == 0) && stC.ppl_blocked_procs.empty();
+            Check("62. Issue #64 Zero False-Positive PPL Tagging on Normal Caged Processes",
+                  actC && zeroFalsePpl,
+                  "Act=" + std::string(actC ? "OK" : "FAIL") +
+                  ", BypassedPpl=" + std::to_string(stC.bypassed_ppl_count) +
+                  ", ModFlushes=" + std::to_string(stC.mod_flush_count) +
+                  ", StandbyPurges=" + std::to_string(stC.standby_purge_count));
+            TerminateProcess(piP.hProcess, 0);
+            WaitForSingleObject(piP.hProcess, 2000);
+            CloseHandle(piP.hProcess);
+            CloseHandle(piP.hThread);
+        } else {
+            Check("62. Issue #64 Zero False-Positive PPL Tagging on Normal Caged Processes", false, "Failed to spawn smm_memhog.exe");
+        }
+        DeleteFileW(rfPpl.c_str());
+    }
+
     ShutdownResourceCage();
     RequestCleanerShutdown();
     // Clean teardown
