@@ -3336,6 +3336,22 @@ bool RunCompressionGovernorTick(uint32_t ws_threshold_mb, double ratio_degrade_p
     return trimmed;
 }
 
+bool ForceTrimCompressionStoreForCage(uint32_t ws_threshold_mb) {
+    if (g_clean_in_progress.load(std::memory_order_acquire) || g_bg_drain_active.load(std::memory_order_acquire)) {
+        return false;
+    }
+    auto telem = QueryCompressionStoreTelemetry(ws_threshold_mb, 50.0);
+    if (!telem.available || telem.ws_bytes < static_cast<uint64_t>(ws_threshold_mb) * 1024ULL * 1024ULL) {
+        return false;
+    }
+    int passes = 0;
+    SIZE_T pages = 0;
+    DWORD compPid = 0;
+    NTSTATUS_T st = SMM_STATUS_SUCCESS;
+    ScopedThreadAuthority auth;
+    return TrimCompressionStoreQuick(L"CAGE_COMP", 1, 150.0, passes, pages, compPid, st);
+}
+
 
 // ============================================================================
 // v9.3.0: Batch Restart & Single-Way Batch Terminate (Issues #29 & #30)

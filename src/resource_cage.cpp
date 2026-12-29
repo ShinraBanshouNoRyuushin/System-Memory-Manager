@@ -11,8 +11,10 @@
 #include <algorithm>
 #include <atomic>
 #include <cwctype>
+#include <fstream>
 #include <mutex>
 #include <sstream>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -45,6 +47,12 @@ constexpr ULONG kProcessIoPriority          = 33;
 constexpr ULONG kProcessPagePriority        = 39;
 constexpr ULONG kSystemMemoryListInfo       = 80;
 constexpr ULONG kMemoryFlushModifiedListCmd = 3;
+
+// v9.6.3 Anti-Freeze Livelock-Proof Working Set Floors:
+// Never crush a 64-bit process to 2 MB HARDWS_MAX (causes page-fault livelock / "Not Responding").
+// Headless/background processes clamp to >= 12 MB; GUI/windowed processes clamp to >= 24 MB.
+constexpr uint64_t kMinHeadlessHardWsBytes  = 12ULL * 1024ULL * 1024ULL;
+constexpr uint64_t kMinGuiHardWsBytes       = 24ULL * 1024ULL * 1024ULL;
 
 struct SmmMemoryPriorityInfo {
     ULONG MemoryPriority;
@@ -102,6 +110,7 @@ bool                               g_cage_active       = false;
 bool                               g_cage_auto_triggered = false;
 ResourceCageProfile                g_active_cage_profile{};
 ResourceCageStatus                 g_cage_status{};
+
 struct SavedProcState {
     DWORD     orig_priority_class = NORMAL_PRIORITY_CLASS;
     DWORD_PTR orig_affinity_mask  = 0;
@@ -131,6 +140,8 @@ uint32_t                           g_mod_flush_count        = 0;
 uint32_t                           g_comp_trim_count        = 0;
 std::atomic<bool>                  g_cage_shutdown{false};
 std::atomic<bool>                  g_cage_active_atomic{false};
+std::atomic<int>                   g_cage_mode_atomic{0}; // 0=SYSTEM_WIDE, 1=ISOLATED_ENTITIES
+std::atomic<uint64_t>              g_cage_generation{0}; // Epoch guard preventing stale post-deactivation status writes
 
 PFN_NtSetInformationProcess ResolveNtSetInfoProc() {
     static PFN_NtSetInformationProcess fn = []() -> PFN_NtSetInformationProcess {
@@ -158,12 +169,14 @@ bool FlushModifiedPageListDirect() {
     return st >= 0;
 }
 
+// v9.6.3 Anti-Freeze: Use Low (1) instead of VeryLow (0) and MEMORY_PRIORITY_LOW (2) instead of 1
+// so caged processes slow down drastically without starving on page-in I/O.
 void ApplyLowIoAndPagePriority(HANDLE hProc) {
     auto fn = ResolveNtSetInfoProc();
     if (!fn || !hProc) return;
-    ULONG ioPrio = 0; // IoPriorityVeryLow
+    ULONG ioPrio = 1; // IoPriorityLow (drastically throttled, never starved)
     fn(hProc, kProcessIoPriority, &ioPrio, sizeof(ioPrio));
-    SmmMemoryPriorityInfo memPrio{ 1 }; // MEMORY_PRIORITY_VERY_LOW
+    SmmMemoryPriorityInfo memPrio{ 2 }; // MEMORY_PRIORITY_LOW
     fn(hProc, kProcessPagePriority, &memPrio, sizeof(memPrio));
 }
 
@@ -175,6 +188,48 @@ bool RestoreNormalIoAndPagePriority(HANDLE hProc) {
     SmmMemoryPriorityInfo memPrio{ 5 }; // MEMORY_PRIORITY_NORMAL
     LONG st2 = fn(hProc, kProcessPagePriority, &memPrio, sizeof(memPrio));
     return (st1 >= 0) || (st2 >= 0);
+}
+
+BOOL CALLBACK CollectGuiPidCallback(HWND hwnd, LPARAM lParam) {
+    if (!IsWindowVisible(hwnd)) return TRUE;
+    DWORD wpid = 0;
+    GetWindowThreadProcessId(hwnd, &wpid);
+    if (wpid > 4) {
+        auto* outSet = reinterpret_cast<std::unordered_set<DWORD>*>(lParam);
+        outSet->insert(wpid);
+    }
+    return TRUE;
+}
+
+std::unordered_set<DWORD> CollectVisibleGuiPids() {
+    std::unordered_set<DWORD> pids;
+    EnumWindows(CollectGuiPidCallback, reinterpret_cast<LPARAM>(&pids));
+    return pids;
+}
+
+DWORD QueryForegroundPid() {
+    HWND hFg = GetForegroundWindow();
+    if (!hFg) return 0;
+    DWORD fgPid = 0;
+    GetWindowThreadProcessId(hFg, &fgPid);
+    return fgPid;
+}
+
+std::vector<DWORD> EnumJobMemberPids(HANDLE hJob) {
+    std::vector<DWORD> out;
+    if (!hJob) return out;
+    constexpr size_t kMaxIds = 2048;
+    std::vector<BYTE> buf(sizeof(JOBOBJECT_BASIC_PROCESS_ID_LIST) + kMaxIds * sizeof(ULONG_PTR));
+    DWORD retLen = 0;
+    if (QueryInformationJobObject(hJob, JobObjectBasicProcessIdList, buf.data(),
+                                  static_cast<DWORD>(buf.size()), &retLen)) {
+        const auto* list = reinterpret_cast<const JOBOBJECT_BASIC_PROCESS_ID_LIST*>(buf.data());
+        for (DWORD i = 0; i < list->NumberOfProcessIdsInList; ++i) {
+            DWORD mpid = static_cast<DWORD>(list->ProcessIdList[i]);
+            if (mpid > 4) out.push_back(mpid);
+        }
+    }
+    return out;
 }
 
 SavedProcState& CaptureOriginalProcStateLocked(DWORD pid) {
@@ -248,6 +303,34 @@ void RestoreSingleProcessState(DWORD pid, const SavedProcState& saved, DWORD_PTR
     }
 }
 
+void SaveCageRecoveryJournalLocked() {
+    std::wstring jPath = GetCageRecoveryJournalPath();
+    if (jPath.empty()) return;
+    std::ofstream ofs(jPath.c_str(), std::ios::out | std::ios::trunc);
+    if (!ofs.is_open()) return;
+    ofs << "#SMM_CAGE_JOURNAL_V1\n";
+    for (const auto& kv : g_saved_proc_states) {
+        const SavedProcState& s = kv.second;
+        if (!s.ws_modified && !s.priority_modified && !s.affinity_modified && !s.io_page_modified) continue;
+        ofs << kv.first << '\t'
+            << s.orig_priority_class << '\t'
+            << static_cast<unsigned long long>(s.orig_affinity_mask) << '\t'
+            << static_cast<unsigned long long>(s.orig_ws_min) << '\t'
+            << static_cast<unsigned long long>(s.orig_ws_max) << '\t'
+            << (s.ws_modified ? 1 : 0) << '\t'
+            << (s.priority_modified ? 1 : 0) << '\t'
+            << (s.affinity_modified ? 1 : 0) << '\t'
+            << (s.io_page_modified ? 1 : 0) << '\n';
+    }
+}
+
+void DeleteCageRecoveryJournal() {
+    std::wstring jPath = GetCageRecoveryJournalPath();
+    if (!jPath.empty()) {
+        DeleteFileW(jPath.c_str());
+    }
+}
+
 RestoreTally RestoreAllCagedProcessesLocked() {
     RestoreTally tally{};
     DWORD_PTR selfAff = 0, sysAff = 0;
@@ -257,6 +340,7 @@ RestoreTally RestoreAllCagedProcessesLocked() {
     }
     g_throttled_ws_caps.clear();
     g_saved_proc_states.clear();
+    DeleteCageRecoveryJournal();
     return tally;
 }
 
@@ -275,16 +359,46 @@ void CloseSingleJob(HANDLE& hJob) {
 }
 
 void CloseCageJobLocked() {
+    // v9.6.3 ZERO-LINGER: Enumerate ALL live member PIDs (including spawned children!)
+    // BEFORE closing Job handles so every process inherits full restoration!
+    auto primaryMembers = EnumJobMemberPids(g_cage_job);
+    for (DWORD mpid : primaryMembers) {
+        auto it = g_saved_proc_states.find(mpid);
+        if (it == g_saved_proc_states.end()) {
+            SavedProcState st{};
+            st.orig_priority_class = NORMAL_PRIORITY_CLASS;
+            st.ws_modified         = true;
+            st.priority_modified   = true;
+            st.affinity_modified   = true;
+            st.io_page_modified    = true;
+            g_saved_proc_states.emplace(mpid, st);
+        } else {
+            it->second.affinity_modified = true;
+            it->second.priority_modified = true;
+        }
+    }
+    auto secondaryMembers = EnumJobMemberPids(g_cage_job_cpu_only);
+    for (DWORD mpid : secondaryMembers) {
+        if (g_saved_proc_states.find(mpid) == g_saved_proc_states.end()) {
+            SavedProcState st{};
+            st.orig_priority_class = NORMAL_PRIORITY_CLASS;
+            st.ws_modified         = true;
+            st.priority_modified   = true;
+            st.io_page_modified    = true;
+            g_saved_proc_states.emplace(mpid, st);
+        }
+    }
+
     CloseSingleJob(g_cage_job);
     CloseSingleJob(g_cage_job_cpu_only);
     g_assigned_job_pids.clear();
 }
 
-bool ApplyHardWsBarrierToPid(DWORD pid, uint64_t currentWs, uint64_t targetMaxWs, bool forceEmptyFirst) {
-    constexpr uint64_t kAbsMinWs = 256ULL * 1024ULL;        // 256 KB minimum (64 pages, safe >= 20-page OS floor)
-    constexpr uint64_t kAbsMaxWs = 2ULL * 1024ULL * 1024ULL; // 2 MB hard ceiling floor
-    uint64_t maxWs = std::max(targetMaxWs, kAbsMaxWs);
-    uint64_t minWs = std::clamp(maxWs / 4ULL, kAbsMinWs, 1024ULL * 1024ULL);
+bool ApplyHardWsBarrierToPid(DWORD pid, uint64_t currentWs, uint64_t targetMaxWs, bool forceEmptyFirst, bool isGuiProc) {
+    constexpr uint64_t kAbsMinWs = 256ULL * 1024ULL; // 256 KB minimum (64 pages, safe >= 20-page OS floor)
+    const uint64_t floorWs = isGuiProc ? kMinGuiHardWsBytes : kMinHeadlessHardWsBytes;
+    uint64_t maxWs = std::max(targetMaxWs, floorWs);
+    uint64_t minWs = std::clamp(maxWs / 4ULL, kAbsMinWs, 2ULL * 1024ULL * 1024ULL);
     if (minWs >= maxWs) minWs = kAbsMinWs;
 
     HANDLE hProc = OpenProcess(PROCESS_SET_QUOTA | PROCESS_SET_INFORMATION, FALSE, pid);
@@ -303,7 +417,6 @@ bool ApplyHardWsBarrierToPid(DWORD pid, uint64_t currentWs, uint64_t targetMaxWs
         static_cast<SIZE_T>(maxWs),
         QUOTA_LIMITS_HARDWS_MAX_ENABLE | QUOTA_LIMITS_HARDWS_MIN_DISABLE);
     if (!ok) {
-        // Fallback: try HARDWS_MAX_ENABLE alone if OS rejects combined flags
         ok = SetProcessWorkingSetSizeEx(
             hProc,
             static_cast<SIZE_T>(minWs),
@@ -348,6 +461,64 @@ std::vector<CageProcNode> SnapshotLiveProcesses() {
 
 } // namespace
 
+std::wstring GetCageRecoveryJournalPath() {
+    wchar_t modPath[MAX_PATH]{};
+    DWORD n = GetModuleFileNameW(nullptr, modPath, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH) return L"cage_recovery.state";
+    std::wstring p(modPath, n);
+    size_t pos = p.find_last_of(L"\\/");
+    if (pos == std::wstring::npos) return L"cage_recovery.state";
+    return p.substr(0, pos + 1) + L"cage_recovery.state";
+}
+
+size_t RecoverOrphanedCageStateOnStartup() {
+    std::wstring jPath = GetCageRecoveryJournalPath();
+    std::ifstream ifs(jPath.c_str());
+    if (!ifs.is_open()) return 0;
+
+    DWORD_PTR selfAff = 0, sysAff = 0;
+    GetProcessAffinityMask(GetCurrentProcess(), &selfAff, &sysAff);
+    RestoreTally tally{};
+    size_t entries = 0;
+
+    std::string line;
+    while (std::getline(ifs, line)) {
+        if (line.empty() || line[0] == '#') continue;
+        std::istringstream iss(line);
+        DWORD pid = 0;
+        DWORD origPrio = NORMAL_PRIORITY_CLASS;
+        unsigned long long origAff = 0, origMin = 0, origMax = 0;
+        int wsM = 1, prioM = 1, affM = 1, ioM = 1;
+        if (!(iss >> pid >> origPrio >> origAff >> origMin >> origMax >> wsM >> prioM >> affM >> ioM)) continue;
+        if (pid <= 4 || pid == GetCurrentProcessId()) continue;
+
+        SavedProcState st{};
+        st.orig_priority_class = origPrio ? origPrio : NORMAL_PRIORITY_CLASS;
+        st.orig_affinity_mask  = static_cast<DWORD_PTR>(origAff);
+        st.orig_ws_min         = static_cast<SIZE_T>(origMin);
+        st.orig_ws_max         = static_cast<SIZE_T>(origMax);
+        st.ws_captured         = (origMin > 0 && origMax > origMin);
+        st.ws_modified         = (wsM != 0);
+        st.priority_modified   = (prioM != 0);
+        st.affinity_modified   = (affM != 0);
+        st.io_page_modified    = (ioM != 0);
+        RestoreSingleProcessState(pid, st, sysAff, tally);
+        ++entries;
+    }
+    ifs.close();
+    DeleteCageRecoveryJournal();
+
+    if (entries > 0) {
+        LogEvent(LogLevel::INFO, L"CAGE",
+                 L"Startup Crash-Recovery auto-healed " + std::to_wstring(entries) +
+                 L" orphaned process(es) | LiftedWS=" + std::to_wstring(tally.lifted_ws) +
+                 L" | RestoredPrio=" + std::to_wstring(tally.restored_prio) +
+                 L" | RestoredAff=" + std::to_wstring(tally.restored_aff) +
+                 L" | RestoredIO=" + std::to_wstring(tally.restored_io));
+    }
+    return entries;
+}
+
 const std::vector<CriticalOsEntry>& GetCriticalOsUncagedManifest() {
     static const std::vector<CriticalOsEntry> kManifest = {
         // Kernel & Core Session
@@ -372,11 +543,41 @@ const std::vector<CriticalOsEntry>& GetCriticalOsUncagedManifest() {
         { L"sihost.exe",                L"Compositor & Audio",   L"Shell Infrastructure Host" },
         { L"ctfmon.exe",                L"Compositor & Audio",   L"Keyboard & IME input framework" },
         { L"conhost.exe",               L"Compositor & Audio",   L"Console Window Host" },
-        // Windows Shell & Input
+        // Windows Shell, HID & Input Hosts (v9.6.3: prevents mouse/keyboard stalls)
         { L"explorer.exe",              L"Shell & Input",        L"Desktop, taskbar & Alt-Tab responsiveness" },
         { L"ShellExperienceHost.exe",   L"Shell & Input",        L"Shell overlays & notifications" },
         { L"StartMenuExperienceHost.exe", L"Shell & Input",      L"Start menu & shell input host" },
         { L"TextInputHost.exe",         L"Shell & Input",        L"Windows text input experience" },
+        { L"TabTip.exe",                L"Shell & Input",        L"Touch Keyboard & Handwriting input service" },
+        { L"TabTip32.exe",              L"Shell & Input",        L"32-bit Touch Keyboard input service" },
+        { L"WUDFHost.exe",              L"Shell & Input",        L"User-Mode Driver Framework (HID/USB/Touchpad drivers)" },
+        { L"dasHost.exe",               L"Shell & Input",        L"Device Association Framework (Bluetooth/HID peripherals)" },
+        { L"ApplicationFrameHost.exe",  L"Shell & Input",        L"UWP Window Frame & input routing host" },
+        { L"SearchHost.exe",            L"Shell & Input",        L"Windows Search input overlay" },
+        { L"LockApp.exe",               L"Shell & Input",        L"Windows Lock Screen input host" },
+        // Peripheral & Low-Level Input-Hook Daemons (v9.6.3: prevents WH_MOUSE_LL / WH_KEYBOARD_LL freezes)
+        { L"RazerAppEngine.exe",        L"Peripheral & HID",     L"Razer Synapse / Peripheral HID hook engine" },
+        { L"RazerCentralService.exe",   L"Peripheral & HID",     L"Razer Central peripheral service" },
+        { L"RazerSynapseService.exe",   L"Peripheral & HID",     L"Razer Synapse device service" },
+        { L"RazerElevationService.exe", L"Peripheral & HID",     L"Razer peripheral elevation helper" },
+        { L"GameManagerService.exe",    L"Peripheral & HID",     L"Razer Game Manager peripheral service" },
+        { L"GameManagerService3.exe",   L"Peripheral & HID",     L"Razer Game Manager v3 peripheral service" },
+        { L"RzSDKService.exe",          L"Peripheral & HID",     L"Razer Chroma/HID SDK service" },
+        { L"RzSDKServer.exe",           L"Peripheral & HID",     L"Razer Chroma/HID SDK server" },
+        { L"lghub_agent.exe",           L"Peripheral & HID",     L"Logitech G HUB peripheral HID agent" },
+        { L"lghub_system_tray.exe",     L"Peripheral & HID",     L"Logitech G HUB input/tray daemon" },
+        { L"logioptionsplus_agent.exe", L"Peripheral & HID",     L"Logitech Options+ mouse/keyboard agent" },
+        { L"iCUE.exe",                  L"Peripheral & HID",     L"Corsair iCUE peripheral input daemon" },
+        { L"Corsair.Service.exe",       L"Peripheral & HID",     L"Corsair HID device service" },
+        { L"CorsairCpuIdService.exe",   L"Peripheral & HID",     L"Corsair hardware telemetry service" },
+        { L"SteelSeriesGG.exe",         L"Peripheral & HID",     L"SteelSeries GG peripheral daemon" },
+        { L"SynTPEnh.exe",              L"Peripheral & HID",     L"Synaptics Touchpad input enhancer" },
+        { L"ETDCtrl.exe",               L"Peripheral & HID",     L"ELAN Touchpad control daemon" },
+        { L"AutoHotkey.exe",            L"Peripheral & HID",     L"AutoHotkey low-level keyboard/mouse hook" },
+        { L"AutoHotkey64.exe",          L"Peripheral & HID",     L"AutoHotkey v2 x64 keyboard/mouse hook" },
+        { L"AutoHotkeyU64.exe",         L"Peripheral & HID",     L"AutoHotkey Unicode x64 keyboard/mouse hook" },
+        { L"PowerToys.exe",             L"Peripheral & HID",     L"Microsoft PowerToys input/window host" },
+        { L"PowerToys.KeyboardManagerEngine.exe", L"Peripheral & HID", L"PowerToys low-level keyboard remapper" },
         // GPU & Audio Vendor Services
         { L"NVDisplay.Container.exe",   L"GPU & Audio Drivers",  L"NVIDIA Display Driver Container" },
         { L"nvcontainer.exe",           L"GPU & Audio Drivers",  L"NVIDIA LocalSystem / Telemetry Container" },
@@ -409,9 +610,9 @@ bool IsCriticalOsUncagedProcess(DWORD pid, const std::wstring& exe_name) {
 
 std::wstring FormatCriticalOsManifestText() {
     std::wostringstream oss;
-    oss << L"System Memory Manager v9.6.2 — OS Critical Uncaged Shield Manifest ("
+    oss << L"System Memory Manager v9.6.3 — OS Critical & Peripheral HID Uncaged Shield Manifest ("
         << GetCriticalOsUncagedManifest().size() << L" entries)\r\n"
-        << L"These processes are ALWAYS exempt from CPU/RAM caging so Windows compositor, audio, input, and kernel services never stutter or deadlock.\r\n"
+        << L"These processes (plus the active foreground window) are ALWAYS exempt from CPU/RAM caging so Windows compositor, audio, keyboard/mouse HID drivers, and kernel services never stall or deadlock.\r\n"
         << L"Note: OS Critical processes do NOT propagate exclusion to child apps they spawn (e.g., apps launched from explorer.exe are still caged).\r\n"
         << L"User-excluded processes DO propagate exclusion to all child/grandchild processes they spawn.\r\n\r\n";
     std::wstring lastCat;
@@ -428,6 +629,50 @@ std::wstring FormatCriticalOsManifestText() {
 void ClassifyProcessesForCage(std::vector<CageProcNode>& nodes,
                               const ResourceCageProfile& profile,
                               const std::vector<ExcludedEntry>& global_excluded) {
+    std::unordered_map<DWORD, size_t> pidToIdx;
+    pidToIdx.reserve(nodes.size() * 2 + 1);
+    for (size_t i = 0; i < nodes.size(); ++i) {
+        pidToIdx[nodes[i].pid] = i;
+        nodes[i].role = (profile.mode == CageMode::ISOLATED_ENTITIES) ? CageRole::EXCLUDED_DIRECT : CageRole::CAGED;
+    }
+
+    if (profile.mode == CageMode::ISOLATED_ENTITIES) {
+        // Isolated Entity Mode: ONLY target_procs (+ optional child descendants) are CAGED.
+        // OS Critical / Peripheral HID Shield is ALWAYS protected even if accidentally listed.
+        std::unordered_set<std::wstring> targetNames = SplitExeListLower(profile.target_procs);
+        std::unordered_set<DWORD> directTargetPids;
+        for (auto& n : nodes) {
+            if (IsCriticalOsUncagedProcess(n.pid, n.exe_name)) {
+                n.role = CageRole::OS_CRITICAL;
+                continue;
+            }
+            if (targetNames.find(ToLowerTrim(n.exe_name)) != targetNames.end()) {
+                n.role = CageRole::CAGED;
+                directTargetPids.insert(n.pid);
+            }
+        }
+        if (profile.include_target_children && !directTargetPids.empty()) {
+            for (auto& n : nodes) {
+                if (n.role != CageRole::EXCLUDED_DIRECT) continue;
+                DWORD curParent = n.parent_pid;
+                for (int depth = 0; depth < 32 && curParent > 4; ++depth) {
+                    if (directTargetPids.find(curParent) != directTargetPids.end()) {
+                        n.role = CageRole::CAGED;
+                        break;
+                    }
+                    auto pit = pidToIdx.find(curParent);
+                    if (pit == pidToIdx.end()) break;
+                    const auto& pNode = nodes[pit->second];
+                    if (pNode.role == CageRole::OS_CRITICAL) break;
+                    if (pNode.pid == pNode.parent_pid) break;
+                    curParent = pNode.parent_pid;
+                }
+            }
+        }
+        return;
+    }
+
+    // System-Wide Mode: Cage everything except OS Critical / HID Shield and user exclusions
     std::unordered_set<std::wstring> exclNames = SplitExeListLower(profile.excluded_procs);
     if (profile.inherit_global_exclusions) {
         for (const auto& ge : global_excluded) {
@@ -436,14 +681,6 @@ void ClassifyProcessesForCage(std::vector<CageProcNode>& nodes,
         }
     }
 
-    std::unordered_map<DWORD, size_t> pidToIdx;
-    pidToIdx.reserve(nodes.size() * 2 + 1);
-    for (size_t i = 0; i < nodes.size(); ++i) {
-        pidToIdx[nodes[i].pid] = i;
-        nodes[i].role = CageRole::CAGED;
-    }
-
-    // Pass 1: Direct user exclusions & OS Critical Shield
     std::unordered_set<DWORD> directExcludedPids;
     for (auto& n : nodes) {
         if (IsCriticalOsUncagedProcess(n.pid, n.exe_name)) {
@@ -456,8 +693,6 @@ void ClassifyProcessesForCage(std::vector<CageProcNode>& nodes,
         }
     }
 
-    // Pass 2: Parent -> child -> grandchild inheritance strictly from user-excluded roots
-    // (OS Critical processes like explorer.exe / services.exe NEVER propagate exclusion to spawned apps!)
     for (auto& n : nodes) {
         if (n.role != CageRole::CAGED) continue;
         DWORD curParent = n.parent_pid;
@@ -466,10 +701,10 @@ void ClassifyProcessesForCage(std::vector<CageProcNode>& nodes,
                 n.role = CageRole::EXCLUDED_INHERITED;
                 break;
             }
-            auto it = pidToIdx.find(curParent);
-            if (it == pidToIdx.end()) break;
-            const auto& pNode = nodes[it->second];
-            if (pNode.role == CageRole::OS_CRITICAL) break; // Stop at OS boundary (e.g. explorer.exe)
+            auto pit = pidToIdx.find(curParent);
+            if (pit == pidToIdx.end()) break;
+            const auto& pNode = nodes[pit->second];
+            if (pNode.role == CageRole::OS_CRITICAL) break;
             if (pNode.pid == pNode.parent_pid) break;
             curParent = pNode.parent_pid;
         }
@@ -478,6 +713,24 @@ void ClassifyProcessesForCage(std::vector<CageProcNode>& nodes,
 
 ResourceCageProfile MakeDefaultGamingCageProfile() {
     return ResourceCageProfile{};
+}
+
+ResourceCageProfile MakeDefaultIsolatedCageProfile() {
+    ResourceCageProfile p{};
+    p.name                        = L"Isolated App Cage";
+    p.mode                        = CageMode::ISOLATED_ENTITIES;
+    p.ram_hard_cap_mb             = 1024;
+    p.cpu_hard_cap_pct            = 15;
+    p.pin_to_ecores               = true;
+    p.lower_priority_io           = true;
+    p.inherit_global_exclusions   = false;
+    p.include_kernel_pools_in_cap = false;
+    p.auto_trigger                = false;
+    p.include_target_children     = true;
+    p.excluded_procs              = L"";
+    p.target_procs                = L"chrome.exe;msedge.exe;Discord.exe";
+    p.trigger_procs               = L"";
+    return p;
 }
 
 DWORD_PTR DetectHybridECoreAffinityMask() {
@@ -504,7 +757,6 @@ DWORD_PTR DetectHybridECoreAffinityMask() {
         }
         off += info->Size;
     }
-    // Uniform CPU (no hybrid P-core / E-core split)
     if (minEff >= maxEff) return 0;
 
     DWORD_PTR eMask = 0;
@@ -523,11 +775,27 @@ DWORD_PTR DetectHybridECoreAffinityMask() {
 
 bool ActivateResourceCage(const ResourceCageProfile& profile,
                           const std::vector<ExcludedEntry>& global_excluded,
-                          bool auto_triggered) {
+                          bool auto_triggered,
+                          bool async_initial_tick) {
     if (g_cage_shutdown.load(std::memory_order_relaxed)) return false;
 
+    uint64_t activeGen = 0;
     {
         std::lock_guard<std::mutex> lk(g_cage_mtx);
+        // Strict bidirectional mutual exclusion (Issue #51):
+        // Isolated Entity Cage works ONLY when System-Wide Cage is inactive, and vice versa.
+        if (g_cage_active && g_active_cage_profile.mode != profile.mode) {
+            LogEvent(LogLevel::WARN, L"CAGE",
+                     (profile.mode == CageMode::ISOLATED_ENTITIES)
+                         ? L"Blocked Isolated Entity Cage activation: System-Wide Cage is currently active. Deactivate System-Wide Cage first."
+                         : L"Blocked System-Wide Cage activation: Isolated Entity Cage is currently active. Deactivate Isolated Entity Cage first.");
+            return false;
+        }
+        if (profile.mode == CageMode::ISOLATED_ENTITIES && SplitExeListLower(profile.target_procs).empty()) {
+            LogEvent(LogLevel::WARN, L"CAGE",
+                     L"Blocked Isolated Entity Cage activation: specify at least one target executable name.");
+            return false;
+        }
         CloseCageJobLocked();
         RestoreAllCagedProcessesLocked();
 
@@ -564,7 +832,8 @@ bool ActivateResourceCage(const ResourceCageProfile& profile,
             }
         }
 
-        // 2. Basic Limits: NEVER set KILL_ON_JOB_CLOSE! Optional E-Core Affinity + IDLE priority class
+        // 2. Basic Limits: NEVER set KILL_ON_JOB_CLOSE!
+        // v9.6.3 Anti-Freeze: Use BELOW_NORMAL_PRIORITY_CLASS instead of IDLE_PRIORITY_CLASS so caged apps slow down without freezing.
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION extInfo{};
         DWORD basicFlags = 0;
         DWORD_PTR eMask = 0;
@@ -579,7 +848,7 @@ bool ActivateResourceCage(const ResourceCageProfile& profile,
         }
         if (profile.lower_priority_io) {
             basicFlags |= JOB_OBJECT_LIMIT_PRIORITY_CLASS;
-            extInfo.BasicLimitInformation.PriorityClass = IDLE_PRIORITY_CLASS;
+            extInfo.BasicLimitInformation.PriorityClass = BELOW_NORMAL_PRIORITY_CLASS;
         }
         if (basicFlags != 0) {
             extInfo.BasicLimitInformation.LimitFlags = basicFlags;
@@ -595,9 +864,11 @@ bool ActivateResourceCage(const ResourceCageProfile& profile,
             }
         }
 
+        activeGen = g_cage_generation.fetch_add(1, std::memory_order_acq_rel) + 1;
         g_cage_job                = hJob;
         g_cage_job_cpu_only       = hJobCpuOnly;
         g_cage_active             = true;
+        g_cage_mode_atomic.store(static_cast<int>(profile.mode), std::memory_order_release);
         g_cage_active_atomic.store(true, std::memory_order_release);
         g_cage_auto_triggered     = auto_triggered;
         g_active_cage_profile     = profile;
@@ -607,24 +878,40 @@ bool ActivateResourceCage(const ResourceCageProfile& profile,
         g_comp_trim_count         = 0;
         g_cage_status             = ResourceCageStatus{};
         g_cage_status.active      = true;
+        g_cage_status.active_mode = profile.mode;
         g_cage_status.auto_triggered = auto_triggered;
         g_cage_status.profile_name = profile.name;
-        g_cage_status.ram_cap_mb   = std::max(256u, profile.ram_hard_cap_mb);
+        uint32_t minRamCap = (profile.mode == CageMode::ISOLATED_ENTITIES) ? 64u : 256u;
+        g_cage_status.ram_cap_mb   = std::max(minRamCap, profile.ram_hard_cap_mb);
         g_cage_status.cpu_cap_pct  = clampedCpu;
         g_cage_status.ecore_affinity_mask   = eMask;
         g_cage_status.ecore_pinned          = ePinned;
         g_cage_status.verified_job_cpu_rate = verifiedRate;
 
+        bool isIso = (profile.mode == CageMode::ISOLATED_ENTITIES);
         LogEvent(LogLevel::INFO, L"CAGE",
-                 L"Resource Cage ACTIVATED [" + profile.name + L"] | SYS_RAM_BARRIER=" +
+                 std::wstring(isIso ? L"Isolated Entity Cage ACTIVATED [" : L"Resource Cage ACTIVATED [") +
+                 profile.name + (isIso ? L"] | ISOLATED_RAM_CAP=" : L"] | SYS_RAM_BARRIER=") +
                  std::to_wstring(g_cage_status.ram_cap_mb) + L" MB | CPU_HARD_CAP=" +
                  std::to_wstring(clampedCpu) + L"% (JobRate=" + std::to_wstring(verifiedRate) +
                  L") | ECorePin=" + (ePinned ? L"ON" : L"OFF") +
-                 L" | OverheadDrain=" + (profile.include_kernel_pools_in_cap ? L"ON" : L"OFF") +
-                 L" | Auto=" + (auto_triggered ? L"YES" : L"NO"));
+                 (isIso ? (L" | Targets=" + profile.target_procs)
+                        : (L" | OverheadDrain=" + std::wstring(profile.include_kernel_pools_in_cap ? L"ON" : L"OFF"))) +
+                 L" | AntiFreezeFloor=12MB/24MB | Auto=" + (auto_triggered ? L"YES" : L"NO"));
     }
 
-    TickResourceCage(global_excluded);
+    if (async_initial_tick) {
+        // v9.6.3: Never block the UI thread for 8+ seconds during initial activation trim/drain!
+        std::vector<ExcludedEntry> exclCopy = global_excluded;
+        std::thread([exclCopy, activeGen]() {
+            if (g_cage_generation.load(std::memory_order_acquire) == activeGen &&
+                g_cage_active_atomic.load(std::memory_order_acquire)) {
+                TickResourceCage(exclCopy);
+            }
+        }).detach();
+    } else {
+        TickResourceCage(global_excluded);
+    }
     return true;
 }
 
@@ -634,11 +921,12 @@ void DeactivateResourceCage() {
         g_throttled_ws_caps.empty() && g_saved_proc_states.empty()) return;
     std::wstring pname = g_active_cage_profile.name;
     size_t releasedJob = g_assigned_job_pids.size();
-    // Flip atomic flag immediately so any in-flight background tick aborts before overhead drain
+    // Advance epoch & flip atomic flag immediately so any in-flight tick/drain aborts cleanly
+    g_cage_generation.fetch_add(1, std::memory_order_acq_rel);
     g_cage_active = false;
     g_cage_active_atomic.store(false, std::memory_order_release);
     g_cage_auto_triggered = false;
-    // CRITICAL ORDER: Clear & close Job Objects FIRST so Windows unblocks affinity/priority restoration!
+    // CRITICAL ORDER: Enumerate ALL job members + close Job Objects FIRST so Windows unblocks affinity/priority restoration!
     CloseCageJobLocked();
     RestoreTally tally = RestoreAllCagedProcessesLocked();
     g_cage_status = ResourceCageStatus{};
@@ -650,22 +938,58 @@ void DeactivateResourceCage() {
              L" | RestoredIoPagePrio=" + std::to_wstring(tally.restored_io));
 }
 
+bool ActivateSystemWideCage(const ResourceCageProfile& profile,
+                            const std::vector<ExcludedEntry>& global_excluded,
+                            bool auto_triggered,
+                            bool async_initial_tick) {
+    ResourceCageProfile p = profile;
+    p.mode = CageMode::SYSTEM_WIDE;
+    return ActivateResourceCage(p, global_excluded, auto_triggered, async_initial_tick);
+}
+
+bool ActivateIsolatedEntityCage(const ResourceCageProfile& profile,
+                                const std::vector<ExcludedEntry>& global_excluded,
+                                bool auto_triggered,
+                                bool async_initial_tick) {
+    ResourceCageProfile p = profile;
+    p.mode = CageMode::ISOLATED_ENTITIES;
+    return ActivateResourceCage(p, global_excluded, auto_triggered, async_initial_tick);
+}
+
 bool IsResourceCageActive() {
     return g_cage_active_atomic.load(std::memory_order_acquire);
 }
 
+bool IsSystemWideCageActive() {
+    return g_cage_active_atomic.load(std::memory_order_acquire) &&
+           g_cage_mode_atomic.load(std::memory_order_acquire) == static_cast<int>(CageMode::SYSTEM_WIDE);
+}
+
+bool IsIsolatedCageActive() {
+    return g_cage_active_atomic.load(std::memory_order_acquire) &&
+           g_cage_mode_atomic.load(std::memory_order_acquire) == static_cast<int>(CageMode::ISOLATED_ENTITIES);
+}
+
+CageMode GetActiveCageMode() {
+    return static_cast<CageMode>(g_cage_mode_atomic.load(std::memory_order_acquire));
+}
+
 ResourceCageStatus TickResourceCage(const std::vector<ExcludedEntry>& global_excluded) {
     ResourceCageProfile profCopy{};
+    uint64_t myGen = 0;
     {
         std::lock_guard<std::mutex> lk(g_cage_mtx);
         if (!g_cage_active || !g_cage_job) return g_cage_status;
         profCopy = g_active_cage_profile;
+        myGen    = g_cage_generation.load(std::memory_order_acquire);
     }
 
-    // 1. Live system-wide physical RAM telemetry + process tree snapshot
+    // 1. Live system-wide physical RAM telemetry + process tree + GUI/foreground window snapshot
     MemoryStats sysStats = QueryMemoryStats();
     auto nodes = SnapshotLiveProcesses();
     ClassifyProcessesForCage(nodes, profCopy, global_excluded);
+    std::unordered_set<DWORD> guiPids = CollectVisibleGuiPids();
+    DWORD fgPid = QueryForegroundPid();
 
     bool triggerOverheadDrain = false;
     uint64_t drainModBytes    = sysStats.modified_bytes;
@@ -676,16 +1000,37 @@ ResourceCageStatus TickResourceCage(const std::vector<ExcludedEntry>& global_exc
     ResourceCageStatus outStatus{};
     {
         std::lock_guard<std::mutex> lk(g_cage_mtx);
-        if (!g_cage_active || !g_cage_job) return g_cage_status;
+        if (!g_cage_active || !g_cage_job || g_cage_generation.load(std::memory_order_acquire) != myGen) {
+            return g_cage_status;
+        }
 
         int cagedCnt = 0, exclDirCnt = 0, exclInhCnt = 0, osCritCnt = 0, pplCnt = 0;
         uint64_t cagedRam = 0, exclRam = 0;
         std::vector<CageProcNode*> cagedList;
         std::unordered_set<DWORD> liveCagedPids;
+        bool journalDirty = false;
+
+        DWORD_PTR selfAff = 0, sysAff = 0;
+        GetProcessAffinityMask(GetCurrentProcess(), &selfAff, &sysAff);
 
         for (auto& n : nodes) {
-            if (n.role == CageRole::OS_CRITICAL) {
+            // v9.6.3 Peripheral & Active-Window Protection:
+            // In SYSTEM_WIDE mode, exempt the live foreground window so active typing/clicking never stalls.
+            // In ISOLATED_ENTITIES mode, user explicitly targeted this entity (anti-freeze 24MB floor still prevents freezes).
+            bool isForegroundExempt = (profCopy.mode == CageMode::SYSTEM_WIDE &&
+                                       fgPid > 4 && n.pid == fgPid && n.role == CageRole::CAGED);
+            if (n.role == CageRole::OS_CRITICAL || isForegroundExempt) {
                 ++osCritCnt;
+                if (isForegroundExempt) {
+                    g_throttled_ws_caps.erase(n.pid);
+                    auto fgSv = g_saved_proc_states.find(n.pid);
+                    if (fgSv != g_saved_proc_states.end()) {
+                        RestoreTally fgTally{};
+                        RestoreSingleProcessState(n.pid, fgSv->second, sysAff, fgTally);
+                        g_saved_proc_states.erase(fgSv);
+                        journalDirty = true;
+                    }
+                }
                 continue;
             }
             if (n.role == CageRole::EXCLUDED_DIRECT || n.role == CageRole::EXCLUDED_INHERITED) {
@@ -695,16 +1040,15 @@ ResourceCageStatus TickResourceCage(const std::vector<ExcludedEntry>& global_exc
                 g_throttled_ws_caps.erase(n.pid);
                 auto svIt = g_saved_proc_states.find(n.pid);
                 if (svIt != g_saved_proc_states.end()) {
-                    DWORD_PTR selfAff = 0, sysAff = 0;
-                    GetProcessAffinityMask(GetCurrentProcess(), &selfAff, &sysAff);
                     RestoreTally dummyTally{};
                     RestoreSingleProcessState(n.pid, svIt->second, sysAff, dummyTally);
                     g_saved_proc_states.erase(svIt);
+                    journalDirty = true;
                 }
                 continue;
             }
 
-            // Role == CAGED: NEVER skip from cagedRam/cagedList even if Job assignment or PROCESS_TERMINATE fails!
+            // Role == CAGED
             liveCagedPids.insert(n.pid);
             if (g_assigned_job_pids.find(n.pid) == g_assigned_job_pids.end()) {
                 SavedProcState& savedSt = CaptureOriginalProcStateLocked(n.pid);
@@ -713,31 +1057,38 @@ ResourceCageStatus TickResourceCage(const std::vector<ExcludedEntry>& global_exc
                     BOOL assignedPrimary = AssignProcessToJobObject(g_cage_job, hProc);
                     BOOL assigned = assignedPrimary;
                     if (!assigned && g_cage_job_cpu_only) {
-                        // Fallback for sandboxed Chrome/Brave renderers already inside an inner Job Object
                         assigned = AssignProcessToJobObject(g_cage_job_cpu_only, hProc);
                     }
                     if (assigned) {
                         g_assigned_job_pids.insert(n.pid);
                         if (assignedPrimary && g_cage_status.ecore_pinned) savedSt.affinity_modified = true;
                         if (assignedPrimary && profCopy.lower_priority_io) savedSt.priority_modified = true;
+                        journalDirty = true;
                     } else if (GetLastError() == ERROR_ACCESS_DENIED) {
                         ++pplCnt;
                     }
                     if (profCopy.lower_priority_io) {
-                        if (SetPriorityClass(hProc, IDLE_PRIORITY_CLASS)) savedSt.priority_modified = true;
+                        if (SetPriorityClass(hProc, BELOW_NORMAL_PRIORITY_CLASS)) {
+                            savedSt.priority_modified = true;
+                            journalDirty = true;
+                        }
                         ApplyLowIoAndPagePriority(hProc);
                         savedSt.io_page_modified = true;
+                        journalDirty = true;
                     }
                     CloseHandle(hProc);
                 } else {
                     if (GetLastError() == ERROR_ACCESS_DENIED) ++pplCnt;
-                    // Still attempt low priority without PROCESS_TERMINATE
                     HANDLE hInfo = OpenProcess(PROCESS_SET_INFORMATION, FALSE, n.pid);
                     if (hInfo) {
                         if (profCopy.lower_priority_io) {
-                            if (SetPriorityClass(hInfo, IDLE_PRIORITY_CLASS)) savedSt.priority_modified = true;
+                            if (SetPriorityClass(hInfo, BELOW_NORMAL_PRIORITY_CLASS)) {
+                                savedSt.priority_modified = true;
+                                journalDirty = true;
+                            }
                             ApplyLowIoAndPagePriority(hInfo);
                             savedSt.io_page_modified = true;
+                            journalDirty = true;
                         }
                         CloseHandle(hInfo);
                     }
@@ -758,30 +1109,46 @@ ResourceCageStatus TickResourceCage(const std::vector<ExcludedEntry>& global_exc
             else ++it;
         }
         for (auto it = g_saved_proc_states.begin(); it != g_saved_proc_states.end(); ) {
-            if (liveCagedPids.find(it->first) == liveCagedPids.end()) it = g_saved_proc_states.erase(it);
-            else ++it;
+            if (liveCagedPids.find(it->first) == liveCagedPids.end()) {
+                it = g_saved_proc_states.erase(it);
+                journalDirty = true;
+            } else ++it;
         }
 
-        // 2. System-Wide Non-Excluded Physical RAM Accounting (Inviolable Barrier)
-        // NonExclPhysUsed = Total PhysUsed - ExcludedRAM (clamped >= cagedRam)
-        // Overhead = NonExclPhysUsed - CagedRAM (Kernel Pools + OS Critical + Modified + MemCompression)
-        uint64_t rawCapBytes = static_cast<uint64_t>(std::max(256u, profCopy.ram_hard_cap_mb)) * 1024ULL * 1024ULL;
-        uint64_t nonExclPhys = (sysStats.phys_used > exclRam) ? (sysStats.phys_used - exclRam) : 0ULL;
-        if (nonExclPhys < cagedRam) nonExclPhys = cagedRam;
-        uint64_t overheadBytes = (nonExclPhys > cagedRam) ? (nonExclPhys - cagedRam) : 0ULL;
-
-        constexpr uint64_t kHardFloorBytes  = 2ULL * 1024ULL * 1024ULL;  // 2 MB hard ceiling floor per caged process
-        constexpr uint64_t kCrushBudgetMin  = 64ULL * 1024ULL * 1024ULL; // 64 MB aggregate floor when overhead >= cap
-
-        uint64_t cagedBudgetBytes = kCrushBudgetMin;
-        if (rawCapBytes > overheadBytes + kCrushBudgetMin) {
-            cagedBudgetBytes = rawCapBytes - overheadBytes;
+        // 2. Physical RAM Accounting (System-Wide vs Isolated Entity Mode)
+        bool isIsolatedMode = (profCopy.mode == CageMode::ISOLATED_ENTITIES);
+        uint64_t rawCapBytes = static_cast<uint64_t>(std::max(isIsolatedMode ? 64u : 256u, profCopy.ram_hard_cap_mb)) * 1024ULL * 1024ULL;
+        uint64_t nonExclPhys = 0ULL;
+        uint64_t overheadBytes = 0ULL;
+        uint64_t cagedBudgetBytes = rawCapBytes;
+        bool breached = false;
+        bool crushMode = false;
+        if (isIsolatedMode) {
+            // Isolated Entity Mode: RAM cap applies strictly to the targeted entities ONLY.
+            nonExclPhys = cagedRam;
+            overheadBytes = 0ULL;
+            cagedBudgetBytes = rawCapBytes;
+            breached = (cagedRam > rawCapBytes);
+            crushMode = false;
+        } else {
+            // System-Wide Mode (Anti-Death-Spiral v9.6.3)
+            nonExclPhys = (sysStats.phys_used > exclRam) ? (sysStats.phys_used - exclRam) : 0ULL;
+            if (nonExclPhys < cagedRam) nonExclPhys = cagedRam;
+            overheadBytes = (nonExclPhys > cagedRam) ? (nonExclPhys - cagedRam) : 0ULL;
+            uint64_t excessComp = (sysStats.comp_ws_bytes > 128ULL * 1024ULL * 1024ULL)
+                ? (sysStats.comp_ws_bytes - 128ULL * 1024ULL * 1024ULL)
+                : 0ULL;
+            uint64_t transientDrainable = sysStats.modified_bytes + excessComp;
+            uint64_t effectiveOverhead = (overheadBytes > transientDrainable) ? (overheadBytes - transientDrainable) : 0ULL;
+            constexpr uint64_t kCrushBudgetMin = 256ULL * 1024ULL * 1024ULL;
+            cagedBudgetBytes = kCrushBudgetMin;
+            if (rawCapBytes > effectiveOverhead + kCrushBudgetMin) {
+                cagedBudgetBytes = rawCapBytes - effectiveOverhead;
+            }
+            breached = (nonExclPhys > rawCapBytes) || (cagedRam > cagedBudgetBytes);
+            crushMode = (effectiveOverhead >= rawCapBytes);
         }
 
-        bool breached = (nonExclPhys > rawCapBytes) || (cagedRam > cagedBudgetBytes);
-        bool crushMode = (overheadBytes >= rawCapBytes);
-
-        // Sort caged processes descending by Working Set so largest hogs (Chrome/Brave/Everything) are hit first
         std::sort(cagedList.begin(), cagedList.end(), [](const CageProcNode* a, const CageProcNode* b) {
             return a->ws_bytes > b->ws_bytes;
         });
@@ -789,55 +1156,64 @@ ResourceCageStatus TickResourceCage(const std::vector<ExcludedEntry>& global_exc
         if (breached && !cagedList.empty()) {
             double ratio = (cagedRam > 0)
                 ? (static_cast<double>(cagedBudgetBytes) / static_cast<double>(cagedRam))
-                : 0.1;
+                : 0.25;
             if (ratio > 0.85) ratio = 0.85;
 
             for (CageProcNode* p : cagedList) {
+                bool isGui = (guiPids.find(p->pid) != guiPids.end());
+                uint64_t floorWs = isGui ? kMinGuiHardWsBytes : kMinHeadlessHardWsBytes;
                 uint64_t targetWs = crushMode
-                    ? kHardFloorBytes
+                    ? floorWs
                     : static_cast<uint64_t>(static_cast<double>(p->ws_bytes) * ratio * 0.85);
-                if (targetWs < kHardFloorBytes) targetWs = kHardFloorBytes;
+                if (targetWs < floorWs) targetWs = floorWs;
 
                 auto capIt = g_throttled_ws_caps.find(p->pid);
                 bool alreadyTight = (capIt != g_throttled_ws_caps.end() &&
                                      capIt->second <= targetWs &&
-                                     p->ws_bytes <= targetWs + 1024ULL * 1024ULL);
+                                     p->ws_bytes <= targetWs + 2ULL * 1024ULL * 1024ULL);
                 if (alreadyTight) continue;
 
                 SavedProcState& wsSt = CaptureOriginalProcStateLocked(p->pid);
-                if (ApplyHardWsBarrierToPid(p->pid, p->ws_bytes, targetWs, true)) {
+                if (ApplyHardWsBarrierToPid(p->pid, p->ws_bytes, targetWs, true, isGui)) {
                     wsSt.ws_modified = true;
                     g_throttled_ws_caps[p->pid] = targetWs;
+                    journalDirty = true;
                     ++trimmedNow;
                 }
             }
         } else if (!cagedList.empty()) {
-            // Preemptive Sealing: lock EVERY newly spawned / uncapped caged process with HARDWS_MAX
-            // BEFORE it can burst 2-3 GB (e.g. Chrome/Brave/Gemini tab reload) past the barrier!
             uint64_t headroom = (rawCapBytes > nonExclPhys) ? (rawCapBytes - nonExclPhys) : 0ULL;
             bool nearCap = (nonExclPhys >= (rawCapBytes * 90ULL) / 100ULL);
             uint64_t burstAllowance = nearCap
-                ? std::max(kHardFloorBytes * 2ULL, headroom / 4ULL)
-                : std::max(kHardFloorBytes * 4ULL, std::min(headroom / 2ULL, rawCapBytes / 8ULL));
+                ? std::max(kMinGuiHardWsBytes, headroom / 4ULL)
+                : std::max(kMinGuiHardWsBytes * 2ULL, std::min(headroom / 2ULL, rawCapBytes / 8ULL));
 
             for (CageProcNode* p : cagedList) {
-                uint64_t maxAllowed = std::max(kHardFloorBytes * 2ULL,
-                    std::min(p->ws_bytes + burstAllowance, cagedBudgetBytes / 2ULL + kHardFloorBytes * 2ULL));
+                bool isGui = (guiPids.find(p->pid) != guiPids.end());
+                uint64_t floorWs = isGui ? kMinGuiHardWsBytes : kMinHeadlessHardWsBytes;
+                uint64_t maxAllowed = std::max(floorWs,
+                    std::min(p->ws_bytes + burstAllowance, cagedBudgetBytes / 2ULL + floorWs));
                 auto capIt = g_throttled_ws_caps.find(p->pid);
                 if (capIt == g_throttled_ws_caps.end() || capIt->second > maxAllowed + 4ULL * 1024ULL * 1024ULL) {
                     SavedProcState& wsSt = CaptureOriginalProcStateLocked(p->pid);
-                    if (ApplyHardWsBarrierToPid(p->pid, p->ws_bytes, maxAllowed, p->ws_bytes > maxAllowed)) {
+                    if (ApplyHardWsBarrierToPid(p->pid, p->ws_bytes, maxAllowed, p->ws_bytes > maxAllowed, isGui)) {
                         wsSt.ws_modified = true;
                         g_throttled_ws_caps[p->pid] = maxAllowed;
+                        journalDirty = true;
                         if (p->ws_bytes > maxAllowed) ++trimmedNow;
                     }
                 }
             }
         }
 
+        if (journalDirty) {
+            SaveCageRecoveryJournalLocked();
+        }
+
         uint64_t nowMs = GetTickCount64();
-        if (breached && profCopy.include_kernel_pools_in_cap && !IsBgDrainActive()) {
-            if (g_last_overhead_drain_ms == 0 || (nowMs - g_last_overhead_drain_ms) >= 2500ULL) {
+        // Never run system-wide kernel Overhead Drain in Isolated Entity mode!
+        if (!isIsolatedMode && breached && profCopy.include_kernel_pools_in_cap && !IsBgDrainActive()) {
+            if (g_last_overhead_drain_ms == 0 || (nowMs - g_last_overhead_drain_ms) >= 3500ULL) {
                 g_last_overhead_drain_ms = nowMs;
                 triggerOverheadDrain = true;
             }
@@ -882,31 +1258,39 @@ ResourceCageStatus TickResourceCage(const std::vector<ExcludedEntry>& global_exc
         }
     }
 
-    // 3. Execute Kernel Overhead Drain OUTSIDE the mutex (abort immediately if deactivated mid-tick!)
-    if (triggerOverheadDrain && g_cage_active_atomic.load(std::memory_order_acquire)) {
+    // 3. Execute Kernel Overhead Drain OUTSIDE the mutex (strictly epoch-guarded so deactivation immediately aborts!)
+    if (triggerOverheadDrain &&
+        g_cage_active_atomic.load(std::memory_order_acquire) &&
+        g_cage_generation.load(std::memory_order_acquire) == myGen) {
         bool didComp = false;
         bool didMod  = false;
-        if (drainCompBytes > 64ULL * 1024ULL * 1024ULL) {
-            if (RunCompressionGovernorTick(64, 50.0)) didComp = true;
+        if (drainCompBytes > 64ULL * 1024ULL * 1024ULL &&
+            g_cage_generation.load(std::memory_order_acquire) == myGen) {
+            if (ForceTrimCompressionStoreForCage(64)) didComp = true;
         }
-        if (drainCacheBytes > 128ULL * 1024ULL * 1024ULL) {
+        if (drainCacheBytes > 128ULL * 1024ULL * 1024ULL &&
+            g_cage_generation.load(std::memory_order_acquire) == myGen) {
             TrimSystemFileCacheOnly();
         }
-        if (drainModBytes > 64ULL * 1024ULL * 1024ULL || trimmedNow > 0) {
+        if ((drainModBytes > 64ULL * 1024ULL * 1024ULL || trimmedNow > 0) &&
+            g_cage_generation.load(std::memory_order_acquire) == myGen) {
             if (FlushModifiedPageListDirect()) didMod = true;
         }
         if (didComp || didMod) {
             std::lock_guard<std::mutex> lk(g_cage_mtx);
-            if (didComp) ++g_comp_trim_count;
-            if (didMod)  ++g_mod_flush_count;
-            g_cage_status.comp_trim_count = g_comp_trim_count;
-            g_cage_status.mod_flush_count = g_mod_flush_count;
-            outStatus = g_cage_status;
-            LogEvent(LogLevel::INFO, L"CAGE",
-                     L"Overhead Drain completed | CompTrim=" + std::wstring(didComp ? L"OK" : L"SKIP") +
-                     L" | ModFlush=" + std::wstring(didMod ? L"OK" : L"SKIP") +
-                     L" (TotalModFlushes=" + std::to_wstring(g_mod_flush_count) +
-                     L", TotalCompTrims=" + std::to_wstring(g_comp_trim_count) + L")");
+            // v9.6.3 ZERO-LINGER EPOCH GUARD: Never mutate g_cage_status or log if deactivated mid-drain!
+            if (g_cage_active && g_cage_generation.load(std::memory_order_acquire) == myGen) {
+                if (didComp) ++g_comp_trim_count;
+                if (didMod)  ++g_mod_flush_count;
+                g_cage_status.comp_trim_count = g_comp_trim_count;
+                g_cage_status.mod_flush_count = g_mod_flush_count;
+                outStatus = g_cage_status;
+                LogEvent(LogLevel::INFO, L"CAGE",
+                         L"Overhead Drain completed | CompTrim=" + std::wstring(didComp ? L"OK" : L"SKIP") +
+                         L" | ModFlush=" + std::wstring(didMod ? L"OK" : L"SKIP") +
+                         L" (TotalModFlushes=" + std::to_wstring(g_mod_flush_count) +
+                         L", TotalCompTrims=" + std::to_wstring(g_comp_trim_count) + L")");
+            }
         }
     }
 
@@ -928,7 +1312,6 @@ void EvaluateResourceCageAutoTrigger(const std::vector<ResourceCageProfile>& pro
     }
     if (!anyAutoTrigger && !g_cage_active_atomic.load(std::memory_order_acquire)) return;
 
-    // Collect currently running exe names (lowercased)
     std::unordered_set<std::wstring> runningExes;
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (snap == INVALID_HANDLE_VALUE) return;
@@ -964,7 +1347,7 @@ void EvaluateResourceCageAutoTrigger(const std::vector<ResourceCageProfile>& pro
 
     if (matchedProf) {
         if (!activeNow) {
-            ActivateResourceCage(*matchedProf, global_excluded, true);
+            ActivateResourceCage(*matchedProf, global_excluded, true, true);
         }
     } else if (activeNow && autoNow) {
         DeactivateResourceCage();

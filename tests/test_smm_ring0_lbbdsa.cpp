@@ -6,6 +6,7 @@
 
 #include <psapi.h>
 #include <cstdio>
+#include <fstream>
 #include <cstdlib>
 #include <string>
 #include <vector>
@@ -1045,7 +1046,7 @@ int wmain() {
             }
 
             constexpr DWORD kHardWsMaxFlag = 0x00000004;
-            bool wasCaged = ((actWsFlags & kHardWsMaxFlag) != 0) && (actPrio == IDLE_PRIORITY_CLASS);
+            bool wasCaged = ((actWsFlags & kHardWsMaxFlag) != 0) && (actPrio == BELOW_NORMAL_PRIORITY_CLASS);
             bool zeroLinger = ((postWsFlags & kHardWsMaxFlag) == 0) &&
                               (postPrio == origPrio) &&
                               (postAff == origAff) &&
@@ -1070,6 +1071,240 @@ int wmain() {
             CloseHandle(piLing.hThread);
         }
         DeleteFileW(readyLing.c_str());
+    }
+
+
+    // 49. Issue #48 Verification: Peripheral & HID Input Safety Shield (Never Cage Mouse/Keyboard/HID Daemons)
+    {
+        ResourceCageProfile gp49 = MakeDefaultGamingCageProfile();
+        std::vector<CageProcNode> simNodes = {
+            { 1001, 4, L"WUDFHost.exe", 20ULL * 1024ULL * 1024ULL, CageRole::CAGED },
+            { 1002, 4, L"RazerAppEngine.exe", 260ULL * 1024ULL * 1024ULL, CageRole::CAGED },
+            { 1003, 4, L"lghub_agent.exe", 90ULL * 1024ULL * 1024ULL, CageRole::CAGED },
+            { 1004, 4, L"iCUE.exe", 180ULL * 1024ULL * 1024ULL, CageRole::CAGED },
+            { 1005, 4, L"AutoHotkey64.exe", 15ULL * 1024ULL * 1024ULL, CageRole::CAGED },
+            { 1006, 4, L"PowerToys.exe", 60ULL * 1024ULL * 1024ULL, CageRole::CAGED },
+            { 1007, 4, L"chrome.exe", 450ULL * 1024ULL * 1024ULL, CageRole::CAGED }
+        };
+        ClassifyProcessesForCage(simNodes, gp49, {});
+        bool allPeriphSafe = true;
+        for (size_t idx = 0; idx < 6; ++idx) {
+            if (simNodes[idx].role != CageRole::OS_CRITICAL) allPeriphSafe = false;
+        }
+        bool chromeCaged = (simNodes[6].role == CageRole::CAGED);
+        Check("49. Issue #48 Peripheral & HID Input Safety Shield (Razer/Logi/Corsair/WUDFHost/AHK/PowerToys Exempt)",
+              allPeriphSafe && chromeCaged,
+              "AllPeriphExempt=" + std::string(allPeriphSafe ? "YES" : "NO") +
+              ", ChromeCaged=" + std::string(chromeCaged ? "YES" : "NO"));
+    }
+
+    // 50. Issue #49 Verification: Anti-Freeze Livelock-Proof WS Floor (>=12 MB) & BELOW_NORMAL + IoPriorityLow
+    {
+        PROCESS_INFORMATION piAf{};
+        STARTUPINFOW siAf{};
+        siAf.cb = sizeof(siAf);
+        std::wstring readyAf = appDir + L"hog_antifreeze.ready";
+        DeleteFileW(readyAf.c_str());
+        std::wstring cmdAf = L"\"" + appDir + L"smm_memhog.exe\" 160 \"" + readyAf + L"\"";
+        std::vector<wchar_t> cmdBuf(cmdAf.begin(), cmdAf.end());
+        cmdBuf.push_back(L'\0');
+        BOOL spawned = CreateProcessW(nullptr, cmdBuf.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, appDir.c_str(), &siAf, &piAf);
+        bool readyOk = false;
+        if (spawned) {
+            for (int w = 0; w < 60; ++w) {
+                if (GetFileAttributesW(readyAf.c_str()) != INVALID_FILE_ATTRIBUTES) { readyOk = true; break; }
+                Sleep(100);
+            }
+        }
+        if (spawned && readyOk) {
+            using PFN_NtQueryInformationProcess = LONG(NTAPI*)(HANDLE, ULONG, PVOID, ULONG, PULONG);
+            auto fnQ = reinterpret_cast<PFN_NtQueryInformationProcess>(
+                GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryInformationProcess"));
+
+            ResourceCageProfile gp50 = MakeDefaultGamingCageProfile();
+            gp50.ram_hard_cap_mb = 256;
+            gp50.cpu_hard_cap_pct = 10;
+            gp50.lower_priority_io = true;
+            gp50.excluded_procs = L"";
+            gp50.inherit_global_exclusions = false;
+
+            ActivateResourceCage(gp50, {}, false);
+            Sleep(250);
+            TickResourceCage({});
+            Sleep(150);
+
+            SIZE_T wsMin = 0, wsMax = 0;
+            DWORD wsFlags = 0;
+            GetProcessWorkingSetSizeEx(piAf.hProcess, &wsMin, &wsMax, &wsFlags);
+            DWORD prio = GetPriorityClass(piAf.hProcess);
+            ULONG ioPrio = 99, pagePrio = 99;
+            if (fnQ) {
+                ULONG retL = 0;
+                fnQ(piAf.hProcess, 33, &ioPrio, sizeof(ioPrio), &retL);
+                fnQ(piAf.hProcess, 39, &pagePrio, sizeof(pagePrio), &retL);
+            }
+            DeactivateResourceCage();
+
+            bool safeFloor = (wsMax >= 12ULL * 1024ULL * 1024ULL);
+            bool safePrio  = (prio == BELOW_NORMAL_PRIORITY_CLASS) && (ioPrio == 1) && (pagePrio == 2);
+            Check("50. Issue #49 Anti-Freeze Livelock-Proof Floor (>=12 MB) & BELOW_NORMAL + IoLow",
+                  safeFloor && safePrio,
+                  "HardWsMaxMB=" + std::to_string(wsMax / (1024ULL * 1024ULL)) +
+                  ", Prio=" + std::to_string(prio) +
+                  ", Io=" + std::to_string(ioPrio) +
+                  ", Page=" + std::to_string(pagePrio));
+        } else {
+            Check("50. Issue #49 Anti-Freeze Livelock-Proof Floor (>=12 MB) & BELOW_NORMAL + IoLow",
+                  false, "Failed to spawn smm_memhog.exe");
+        }
+        if (piAf.hProcess) {
+            TerminateProcess(piAf.hProcess, 0);
+            WaitForSingleObject(piAf.hProcess, 2000);
+            CloseHandle(piAf.hProcess);
+            CloseHandle(piAf.hThread);
+        }
+        DeleteFileW(readyAf.c_str());
+    }
+
+    // 51. Issue #50 Verification: Startup Crash-Recovery Journal Auto-Heals Orphaned Hard Limits
+    {
+        PROCESS_INFORMATION piRec{};
+        STARTUPINFOW siRec{};
+        siRec.cb = sizeof(siRec);
+        std::wstring readyRec = appDir + L"hog_recover.ready";
+        DeleteFileW(readyRec.c_str());
+        std::wstring cmdRec = L"\"" + appDir + L"smm_memhog.exe\" 64 \"" + readyRec + L"\"";
+        std::vector<wchar_t> cmdBuf(cmdRec.begin(), cmdRec.end());
+        cmdBuf.push_back(L'\0');
+        BOOL spawned = CreateProcessW(nullptr, cmdBuf.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, appDir.c_str(), &siRec, &piRec);
+        bool readyOk = false;
+        if (spawned) {
+            for (int w = 0; w < 60; ++w) {
+                if (GetFileAttributesW(readyRec.c_str()) != INVALID_FILE_ATTRIBUTES) { readyOk = true; break; }
+                Sleep(100);
+            }
+        }
+        if (spawned && readyOk) {
+            SetProcessWorkingSetSizeEx(piRec.hProcess, 256ULL * 1024ULL, 16ULL * 1024ULL * 1024ULL, 0x00000004 | 0x00000002);
+            SetPriorityClass(piRec.hProcess, BELOW_NORMAL_PRIORITY_CLASS);
+            std::wstring jPath = GetCageRecoveryJournalPath();
+            {
+                std::ofstream jfs(jPath.c_str(), std::ios::out | std::ios::trunc);
+                jfs << "#SMM_CAGE_JOURNAL_V1\n"
+                    << piRec.dwProcessId << "\t" << NORMAL_PRIORITY_CLASS << "\t0\t204800\t1413120\t1\t1\t1\t1\n";
+            }
+            size_t healed = RecoverOrphanedCageStateOnStartup();
+            SIZE_T rMin = 0, rMax = 0;
+            DWORD rFlags = 0;
+            GetProcessWorkingSetSizeEx(piRec.hProcess, &rMin, &rMax, &rFlags);
+            DWORD rPrio = GetPriorityClass(piRec.hProcess);
+            bool jGone = (GetFileAttributesW(jPath.c_str()) == INVALID_FILE_ATTRIBUTES);
+            bool ok51 = (healed >= 1) && ((rFlags & 0x00000004) == 0) && (rPrio == NORMAL_PRIORITY_CLASS) && jGone;
+            Check("51. Issue #50 Startup Crash-Recovery Journal Auto-Heals Orphaned Limits",
+                  ok51,
+                  "Healed=" + std::to_string(healed) +
+                  ", PostWsFlags=" + std::to_string(rFlags) +
+                  ", PostPrio=" + std::to_string(rPrio) +
+                  ", JournalDeleted=" + std::string(jGone ? "YES" : "NO"));
+        } else {
+            Check("51. Issue #50 Startup Crash-Recovery Journal Auto-Heals Orphaned Limits",
+                  false, "Failed to spawn smm_memhog.exe");
+        }
+        if (piRec.hProcess) {
+            TerminateProcess(piRec.hProcess, 0);
+            WaitForSingleObject(piRec.hProcess, 2000);
+            CloseHandle(piRec.hProcess);
+            CloseHandle(piRec.hThread);
+        }
+        DeleteFileW(readyRec.c_str());
+    }
+
+    // 52. Issue #51 Verification: Isolated Entity Hard-Limit Cage + Strict Bidirectional Mutual Exclusion
+    {
+        // Part A: Pure classifier verification (only target_procs + children caged; untargeted untouched)
+        ResourceCageProfile isoProf = MakeDefaultIsolatedCageProfile();
+        isoProf.target_procs = L"smm_memhog.exe";
+        isoProf.ram_hard_cap_mb = 64;
+        isoProf.cpu_hard_cap_pct = 15;
+        isoProf.include_target_children = true;
+
+        std::vector<CageProcNode> isoNodes = {
+            { 2001, 4,    L"smm_memhog.exe", 120ULL * 1024ULL * 1024ULL, CageRole::CAGED },
+            { 2002, 2001, L"helper_child.exe", 30ULL * 1024ULL * 1024ULL, CageRole::CAGED },
+            { 2003, 4,    L"notepad.exe",    40ULL * 1024ULL * 1024ULL, CageRole::CAGED },
+            { 2004, 4,    L"dwm.exe",        80ULL * 1024ULL * 1024ULL, CageRole::CAGED }
+        };
+        ClassifyProcessesForCage(isoNodes, isoProf, {});
+        bool clsOk = (isoNodes[0].role == CageRole::CAGED) &&
+                     (isoNodes[1].role == CageRole::CAGED) &&
+                     (isoNodes[2].role == CageRole::EXCLUDED_DIRECT) &&
+                     (isoNodes[3].role == CageRole::OS_CRITICAL);
+
+        // Part B: Live process caging + strict bidirectional mutual exclusion
+        PROCESS_INFORMATION piIso{};
+        STARTUPINFOW siIso{};
+        siIso.cb = sizeof(siIso);
+        std::wstring readyIso = appDir + L"hog_isolated.ready";
+        DeleteFileW(readyIso.c_str());
+        std::wstring cmdIso = L"\"" + appDir + L"smm_memhog.exe\" 120 \"" + readyIso + L"\"";
+        std::vector<wchar_t> cmdBuf(cmdIso.begin(), cmdIso.end());
+        cmdBuf.push_back(L'\0');
+        BOOL spawned = CreateProcessW(nullptr, cmdBuf.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, appDir.c_str(), &siIso, &piIso);
+        bool readyOk = false;
+        if (spawned) {
+            for (int w = 0; w < 60; ++w) {
+                if (GetFileAttributesW(readyIso.c_str()) != INVALID_FILE_ATTRIBUTES) { readyOk = true; break; }
+                Sleep(100);
+            }
+        }
+        if (spawned && readyOk) {
+            ResourceCageProfile sysProf = MakeDefaultGamingCageProfile();
+            bool isoActOk = ActivateIsolatedEntityCage(isoProf, {}, false);
+            Sleep(200);
+            TickResourceCage({});
+            bool isoFlagOk = IsIsolatedCageActive() && !IsSystemWideCageActive();
+            // Mutual Exclusion #1: System-Wide MUST be rejected while Isolated is active!
+            bool sysBlockedWhileIso = !ActivateSystemWideCage(sysProf, {}, false);
+            bool stillIso = IsIsolatedCageActive();
+
+            SIZE_T isoMin = 0, isoMax = 0;
+            DWORD isoFlags = 0;
+            GetProcessWorkingSetSizeEx(piIso.hProcess, &isoMin, &isoMax, &isoFlags);
+            bool targetCaged = ((isoFlags & 0x00000004) != 0) && (GetPriorityClass(piIso.hProcess) == BELOW_NORMAL_PRIORITY_CLASS);
+
+            DeactivateResourceCage();
+            SIZE_T liftMin = 0, liftMax = 0;
+            DWORD liftFlags = 0;
+            GetProcessWorkingSetSizeEx(piIso.hProcess, &liftMin, &liftMax, &liftFlags);
+            bool isoZeroLinger = ((liftFlags & 0x00000004) == 0) && (GetPriorityClass(piIso.hProcess) == NORMAL_PRIORITY_CLASS);
+
+            // Mutual Exclusion #2: Activate System-Wide now; Isolated MUST be rejected while System-Wide is active!
+            bool sysActOk = ActivateSystemWideCage(sysProf, {}, false);
+            bool sysFlagOk = IsSystemWideCageActive() && !IsIsolatedCageActive();
+            bool isoBlockedWhileSys = !ActivateIsolatedEntityCage(isoProf, {}, false);
+            DeactivateResourceCage();
+
+            bool ok52 = clsOk && isoActOk && isoFlagOk && sysBlockedWhileIso && stillIso &&
+                        targetCaged && isoZeroLinger && sysActOk && sysFlagOk && isoBlockedWhileSys;
+            Check("52. Issue #51 Isolated Entity Cage & Bidirectional Mutual Exclusion",
+                  ok52,
+                  "Cls=" + std::string(clsOk ? "OK" : "FAIL") +
+                  ", IsoAct=" + std::string(isoActOk ? "OK" : "FAIL") +
+                  ", SysBlocked=" + std::string(sysBlockedWhileIso ? "YES" : "NO") +
+                  ", TargetCaged=" + std::string(targetCaged ? "YES" : "NO") +
+                  ", ZeroLinger=" + std::string(isoZeroLinger ? "YES" : "NO") +
+                  ", IsoBlocked=" + std::string(isoBlockedWhileSys ? "YES" : "NO"));
+        } else {
+            Check("52. Issue #51 Isolated Entity Cage & Bidirectional Mutual Exclusion",
+                  false, "Failed to spawn smm_memhog.exe");
+        }
+        if (piIso.hProcess) {
+            TerminateProcess(piIso.hProcess, 0);
+            WaitForSingleObject(piIso.hProcess, 2000);
+            CloseHandle(piIso.hProcess);
+            CloseHandle(piIso.hThread);
+        }
+        DeleteFileW(readyIso.c_str());
     }
 
     ShutdownResourceCage();
