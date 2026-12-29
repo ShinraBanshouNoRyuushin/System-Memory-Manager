@@ -13,6 +13,13 @@ enum class CageMode : int {
     ISOLATED_ENTITIES = 1  // Cages ONLY specified target_procs (+ optional children); mutually exclusive with SYSTEM_WIDE
 };
 
+struct IsolatedEntityRule {
+    std::wstring exe_name;
+    uint32_t     ram_hard_cap_mb  = 0;     // Per-entity RAM cap MB (0 = inherit global profile cap)
+    uint32_t     cpu_hard_cap_pct = 0;     // Per-entity CPU cap % (0 = inherit global profile cap)
+    bool         custom_pinned    = false; // Marked after per-entity edit -> immune to global limit changes until manually unmarked
+};
+
 struct ResourceCageProfile {
     std::wstring name                         = L"Gaming Profile";
     CageMode     mode                         = CageMode::SYSTEM_WIDE;
@@ -27,6 +34,7 @@ struct ResourceCageProfile {
     std::wstring excluded_procs               = L"GenshinImpact.exe;Client-Win64-Shipping.exe;KRSDKExternal.exe;KRWebClient.exe;KRWebRender.exe;InstantReplay.exe;ffmpeg.exe;obs64.exe;vgc.exe;vgtray.exe";
     std::wstring target_procs                 = L"";   // Isolated mode: semicolon-separated exe names to cage exclusively
     std::wstring trigger_procs                = L"GenshinImpact.exe;Client-Win64-Shipping.exe;Cyberpunk2077.exe;witcher3.exe;cs2.exe";
+    std::vector<IsolatedEntityRule> isolated_rules; // Isolated mode: per-entity RAM/CPU hard limits + custom_pinned mark
 };
 
 struct CriticalOsEntry {
@@ -74,15 +82,26 @@ struct ResourceCageStatus {
     int          trimmed_last_tick        = 0;
     uint32_t     mod_flush_count          = 0;
     uint32_t     comp_trim_count          = 0;
+    uint32_t     ppl_ring0_trim_count     = 0;
     DWORD_PTR    ecore_affinity_mask      = 0;
     bool         ecore_pinned             = false;
     uint32_t     verified_job_cpu_rate    = 0; // In 1/100th percent (e.g., 1000 = 10.00%)
     uint64_t     last_tick_ms             = 0;
+    std::wstring ppl_blocked_procs;       // Semicolon-separated PPL-protected targets blocked by Windows kernel (e.g. MsMpEng.exe)
 };
 
 // Built-in auditable manifest of Windows OS & peripheral/HID input processes that must remain uncaged
 const std::vector<CriticalOsEntry>& GetCriticalOsUncagedManifest();
 bool IsCriticalOsUncagedProcess(DWORD pid, const std::wstring& exe_name);
+bool IsBsodOrHidCriticalProcess(DWORD pid, const std::wstring& exe_name);
+
+// Isolated per-entity RAM/CPU hard-limit & custom-pin helpers (v9.7.0)
+void SyncIsolatedRulesWithTargets(ResourceCageProfile& profile);
+void ApplyGlobalLimitsToUnpinnedIsolatedRules(ResourceCageProfile& profile, uint32_t new_ram_mb, uint32_t new_cpu_pct);
+bool SetIsolatedEntityCustomLimits(ResourceCageProfile& profile, const std::wstring& exe_name, uint32_t ram_mb, uint32_t cpu_pct);
+bool ClearIsolatedEntityCustomMark(ResourceCageProfile& profile, const std::wstring& exe_name);
+std::wstring SerializeIsolatedRules(const std::vector<IsolatedEntityRule>& rules);
+std::vector<IsolatedEntityRule> DeserializeIsolatedRules(const std::wstring& serialized);
 std::wstring FormatCriticalOsManifestText();
 
 // Pure deterministic process classifier:

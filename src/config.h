@@ -75,7 +75,9 @@ struct AppConfig {
 
     std::vector<MonitoredRule> monitored;
     std::vector<ExcludedEntry> excluded;
-    int active_cage_profile_idx = 0;
+    bool cage_deployment_enabled = false; // v9.7.0: Mode A (false = RAM Cleaning, default) vs Mode B (true = RAM Caging)
+    int  active_cage_mode        = 0;     // v9.7.0: 0 = SYSTEM_WIDE, 1 = ISOLATED_ENTITIES (persists on-the-fly)
+    int  active_cage_profile_idx = 0;
     std::vector<ResourceCageProfile> cage_profiles;
 };
 

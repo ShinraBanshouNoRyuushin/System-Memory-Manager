@@ -79,14 +79,16 @@ def capture_hwnd(hwnd, out_png: pathlib.Path, include_popups=False):
     return w, h
 
 def tab_center_x(cw: int, idx: int) -> int:
-    tw = [166, 142, 98, 180, 174, 76, 128, 114, 134]
+    # Mode A (RAM Cleaning) shows 8 tabs: [0,1,2,3,4,5,6,7]
+    tw = [174, 152, 108, 186, 178, 86, 138, 122]
+    idx = min(idx, len(tw) - 1)
     tot = sum(tw)
-    avail = max(400, cw - 28 - 8 * 6)
+    avail = max(400, cw - 28 - 7 * 6)
     if tot > avail:
         scale = avail / tot
         used = 0
-        for i in range(9):
-            tw[i] = max(60, avail - used) if i == 8 else max(58, int(tw[i] * scale))
+        for i in range(len(tw)):
+            tw[i] = max(64, avail - used) if i == len(tw) - 1 else max(64, int(tw[i] * scale))
             used += tw[i]
     x = 14
     for i in range(idx):
@@ -316,11 +318,20 @@ def main():
         for sp in swarm_procs:
             subprocess.run(["taskkill", "/F", "/T", "/PID", str(sp.pid)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         time.sleep(0.4)
-        # v9.6.0 Issue #43: Tab 8 Resource Cage Profiles
-        click_client(hwnd, tab_center_x(cw, 8), 128)
+        # v9.7.0 Dual-Mode Rework: Switch live via Settings Mode Slider -> Mode B (RAM Caging)
+        click_client(hwnd, tab_center_x(cw, 5), 128)
+        time.sleep(0.4)
+        click_client(hwnd, cw - 80, 173)
         time.sleep(0.7)
-        capture_hwnd(hwnd, EVID / "14_tab8_resource_cage.png")
-        log("[GUI] All 16 native Windows GUI screenshots (including Tab 8 Resource Cage Profiles) captured cleanly.")
+        capture_hwnd(hwnd, EVID / "14_tab8_modeB_sys_cage.png")
+        # Slide System-Wide <-> Isolated Entity Cage slider (rcCageModeCard)
+        click_client(hwnd, max(1090, cw - 16) - 60, 255)
+        time.sleep(0.7)
+        capture_hwnd(hwnd, EVID / "15_tab8_modeB_iso_cage.png")
+        # Slide back to Mode A (RAM Cleaning) via Header Mode Slider (rcOpModeCard)
+        click_client(hwnd, cw - 280, 26)
+        time.sleep(0.7)
+        log("[GUI] All 17 native Windows GUI screenshots (Mode A RAM Cleaning + Mode B System-Wide & Isolated Cage Sliders) captured cleanly.")
 
         # 8. Live Heavy-Use GUI Stress Storm + Anti-Stutter UI Ping + GDI/USER/Handle Leak Check + MP4 Video
         kernel32 = ctypes.windll.kernel32
