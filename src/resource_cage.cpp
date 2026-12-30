@@ -141,6 +141,7 @@ struct RestoreTally {
 };
 
 std::unordered_set<DWORD>                 g_assigned_job_pids;
+std::unordered_set<DWORD>                 g_guarded_excl_pids; // v9.7.4 Issue #70: Excluded PIDs with HARDWS_MIN floor
 std::unordered_map<DWORD, uint64_t>       g_throttled_ws_caps; // PID -> applied HARDWS_MAX bytes
 std::unordered_map<uint32_t, HANDLE>      g_custom_iso_jobs;   // Per-entity CPU % -> dedicated Job Object (Isolated mode)
 std::unordered_map<DWORD, uint64_t>       g_last_ws_adjust_ms; // Per-PID cooldown to prevent 500ms working-set thrashing
@@ -209,17 +210,50 @@ bool EmptyWorkingSetsRing0Direct() {
 // v9.7.3 Issue #65: Protect Globally Excluded PIDs with HARDWS_MIN floor against passive OS aging
 // during Modified/Standby drains, and run Exclusion-Safe per-PID working-set trimming on all other
 // non-excluded processes instead of indiscriminate global MemoryEmptyWorkingSets (cmd=2).
+#ifndef QUOTA_LIMITS_HARDWS_MIN_DISABLE
+#define QUOTA_LIMITS_HARDWS_MIN_DISABLE 0x00000002
+#endif
+
+size_t ReleaseGuardedExcludedWorkingSetsLocked() {
+    size_t released = 0;
+    for (DWORD pid : g_guarded_excl_pids) {
+        if (pid <= 4) continue;
+        HANDLE hEx = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_QUOTA, FALSE, pid);
+        if (!hEx) continue;
+        if (SetProcessWorkingSetSizeEx(hEx, 204800, 1413120, QUOTA_LIMITS_HARDWS_MIN_DISABLE)) {
+            ++released;
+        }
+        CloseHandle(hEx);
+    }
+    g_guarded_excl_pids.clear();
+    return released;
+}
+
 void GuardExcludedWorkingSetsForCage(const std::vector<std::pair<DWORD, uint64_t>>& exclPids, uint64_t physTotal) {
     if (exclPids.empty() || physTotal == 0) return;
+    uint64_t safeCeiling = (physTotal > 2ULL * 1024ULL * 1024ULL * 1024ULL)
+        ? (physTotal - 1024ULL * 1024ULL * 1024ULL)
+        : ((physTotal * 75ULL) / 100ULL);
+    uint64_t maxSingleGuard = std::min<uint64_t>((physTotal * 75ULL) / 100ULL, safeCeiling);
+    std::vector<DWORD> newlyGuarded;
     for (const auto& ep : exclPids) {
         if (ep.first <= 4 || ep.second == 0) continue;
-        if (ep.second >= (physTotal * 45ULL) / 100ULL) continue;
+        if (ep.second >= maxSingleGuard) continue;
         HANDLE hEx = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_QUOTA, FALSE, ep.first);
         if (!hEx) continue;
         SIZE_T minWs = static_cast<SIZE_T>(ep.second);
-        SIZE_T maxWs = static_cast<SIZE_T>(std::min<uint64_t>(physTotal / 2ULL, ep.second + 128ULL * 1024ULL * 1024ULL));
-        SetProcessWorkingSetSizeEx(hEx, minWs, maxWs, QUOTA_LIMITS_HARDWS_MIN_ENABLE);
+        SIZE_T maxWs = static_cast<SIZE_T>(std::min<uint64_t>(safeCeiling, ep.second + 128ULL * 1024ULL * 1024ULL));
+        if (maxWs < minWs) maxWs = minWs;
+        if (SetProcessWorkingSetSizeEx(hEx, minWs, maxWs, QUOTA_LIMITS_HARDWS_MIN_ENABLE)) {
+            newlyGuarded.push_back(ep.first);
+        }
         CloseHandle(hEx);
+    }
+    if (!newlyGuarded.empty()) {
+        std::lock_guard<std::mutex> lk(g_cage_mtx);
+        if (g_cage_active) {
+            for (DWORD pid : newlyGuarded) g_guarded_excl_pids.insert(pid);
+        }
     }
 }
 
@@ -870,6 +904,8 @@ void ClassifyProcessesForCage(std::vector<CageProcNode>& nodes,
         for (const auto& ge : global_excluded) {
             std::wstring low = ToLowerTrim(ge.name);
             if (!low.empty()) masterExclNames.insert(low);
+            std::wstring lowPath = ToLowerTrim(ExtractFileNameFromPath(ge.exe_path));
+            if (!lowPath.empty()) masterExclNames.insert(lowPath);
         }
     }
 
@@ -1169,6 +1205,8 @@ bool ActivateResourceCage(const ResourceCageProfile& profile,
                  L") | ECorePin=" + (ePinned ? L"ON" : L"OFF") +
                  (isIso ? (L" | Targets=" + profile.target_procs)
                         : (L" | OverheadDrain=" + std::wstring(profile.include_kernel_pools_in_cap ? L"ON" : L"OFF"))) +
+                 L" | MasterExclShield=" + std::wstring(profile.inherit_global_exclusions ? L"ON" : L"OFF") +
+                 L" (GlobalExcl=" + std::to_wstring(global_excluded.size()) + L")" +
                  L" | AntiStrangulation=ON(NoWsNuke,3sHysteresis,NormIO) | Auto=" + (auto_triggered ? L"YES" : L"NO"));
     }
 
@@ -1187,10 +1225,29 @@ bool ActivateResourceCage(const ResourceCageProfile& profile,
     return true;
 }
 
+bool UpdateActiveCageProfileLive(const ResourceCageProfile& profile) {
+    std::lock_guard<std::mutex> lk(g_cage_mtx);
+    if (!g_cage_active || g_active_cage_profile.mode != profile.mode) return false;
+    bool prevInherit = g_active_cage_profile.inherit_global_exclusions;
+    g_active_cage_profile     = profile;
+    g_cage_status.profile_name = profile.name;
+    g_cage_status.ram_cap_mb   = std::max(1u, profile.ram_hard_cap_mb);
+    g_cage_status.cpu_cap_pct  = std::clamp(profile.cpu_hard_cap_pct, 1u, 100u);
+    if (prevInherit && !profile.inherit_global_exclusions) {
+        ReleaseGuardedExcludedWorkingSetsLocked();
+    }
+    LogEvent(LogLevel::INFO, L"CAGE",
+             L"Hot-updated active profile [" + profile.name + L"] | MasterExclShield=" +
+             std::wstring(profile.inherit_global_exclusions ? L"ON" : L"OFF") +
+             L" | RamCap=" + std::to_wstring(g_cage_status.ram_cap_mb) +
+             L" MB | CpuCap=" + std::to_wstring(g_cage_status.cpu_cap_pct) + L"%");
+    return true;
+}
+
 void DeactivateResourceCage() {
     std::lock_guard<std::mutex> lk(g_cage_mtx);
     if (!g_cage_active && !g_cage_job && !g_cage_job_cpu_only &&
-        g_throttled_ws_caps.empty() && g_saved_proc_states.empty()) return;
+        g_throttled_ws_caps.empty() && g_saved_proc_states.empty() && g_guarded_excl_pids.empty()) return;
     std::wstring pname = g_active_cage_profile.name;
     size_t releasedJob = g_assigned_job_pids.size();
     // Advance epoch & flip atomic flag immediately so any in-flight tick/drain aborts cleanly
@@ -1201,10 +1258,12 @@ void DeactivateResourceCage() {
     // CRITICAL ORDER: Enumerate ALL job members + close Job Objects FIRST so Windows unblocks affinity/priority restoration!
     CloseCageJobLocked();
     RestoreTally tally = RestoreAllCagedProcessesLocked();
+    size_t releasedExclGuards = ReleaseGuardedExcludedWorkingSetsLocked();
     g_cage_status = ResourceCageStatus{};
     LogEvent(LogLevel::INFO, L"CAGE",
              L"Resource Cage DEACTIVATED [" + pname + L"] | ReleasedJobProcs=" +
              std::to_wstring(releasedJob) + L" | LiftedHardWsCaps=" + std::to_wstring(tally.lifted_ws) +
+             L" | ReleasedExclGuards=" + std::to_wstring(releasedExclGuards) +
              L" | RestoredPriority=" + std::to_wstring(tally.restored_prio) +
              L" | RestoredAffinity=" + std::to_wstring(tally.restored_aff) +
              L" | RestoredIoPagePrio=" + std::to_wstring(tally.restored_io));
@@ -1275,6 +1334,8 @@ ResourceCageStatus TickResourceCage(const std::vector<ExcludedEntry>& global_exc
         for (const auto& ge : global_excluded) {
             std::wstring low = ToLowerTrim(ge.name);
             if (!low.empty()) masterExclSetLower.insert(low);
+            std::wstring lowPath = ToLowerTrim(ExtractFileNameFromPath(ge.exe_path));
+            if (!lowPath.empty()) masterExclSetLower.insert(lowPath);
         }
     }
     if (profCopy.inherit_global_exclusions && !masterExclSetLower.empty()) {
@@ -1730,6 +1791,8 @@ ResourceCageStatus TickResourceCage(const std::vector<ExcludedEntry>& global_exc
                      L" (Budget=" + FormatBytes(static_cast<int64_t>(cagedBudgetBytes)) +
                      L") | Overhead=" + FormatBytes(static_cast<int64_t>(overheadBytes)) +
                      L" | ExclRAM=" + FormatBytes(static_cast<int64_t>(exclRam)) +
+                     L" | MasterExcl=" + std::wstring(profCopy.inherit_global_exclusions ? L"ON(" : L"OFF(") +
+                     std::to_wstring(activeMasterExclPids.size()) + L")" +
                      L" | Sealed=" + std::to_wstring(g_throttled_ws_caps.size()) +
                      L" Trimmed=" + std::to_wstring(trimmedNow) +
                      L" | Mod=" + FormatBytes(static_cast<int64_t>(drainModBytes)) +

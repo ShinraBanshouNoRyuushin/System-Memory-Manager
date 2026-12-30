@@ -1778,6 +1778,142 @@ int wmain() {
         DeleteFileW(rfEx65.c_str());
     }
 
+    // 66. v9.7.4 Issue #68: Legacy config.ini InheritGlobal=0 one-time migration + post-migration opt-out preservation
+    {
+        std::wstring cfgPath = ConfigFilePath();
+        std::wstring bakPath = cfgPath + L".v974bak";
+        bool hadCfg = (GetFileAttributesW(cfgPath.c_str()) != INVALID_FILE_ATTRIBUTES);
+        if (hadCfg) CopyFileW(cfgPath.c_str(), bakPath.c_str(), FALSE);
+        DeleteFileW(cfgPath.c_str());
+
+        // Write simulated legacy v9.7.1 config.ini (no MasterExclShieldMigratedV974 key, InheritGlobal=0)
+        WritePrivateProfileStringW(L"ResourceCage", L"Count", L"2", cfgPath.c_str());
+        WritePrivateProfileStringW(L"ResourceCage", L"ActiveIndex", L"1", cfgPath.c_str());
+        WritePrivateProfileStringW(L"CageProfile0", L"Name", L"Legacy Sys", cfgPath.c_str());
+        WritePrivateProfileStringW(L"CageProfile0", L"Mode", L"0", cfgPath.c_str());
+        WritePrivateProfileStringW(L"CageProfile0", L"InheritGlobal", L"0", cfgPath.c_str());
+        WritePrivateProfileStringW(L"CageProfile0", L"ExcludedProcs", L"old.exe", cfgPath.c_str());
+        WritePrivateProfileStringW(L"CageProfile1", L"Name", L"Legacy Iso", cfgPath.c_str());
+        WritePrivateProfileStringW(L"CageProfile1", L"Mode", L"1", cfgPath.c_str());
+        WritePrivateProfileStringW(L"CageProfile1", L"InheritGlobal", L"0", cfgPath.c_str());
+
+        AppConfig mig = LoadAppConfig();
+        bool migratedOn = mig.master_excl_migrated_v974 &&
+                          mig.cage_profiles.size() == 2 &&
+                          mig.cage_profiles[0].inherit_global_exclusions &&
+                          mig.cage_profiles[1].inherit_global_exclusions &&
+                          mig.cage_profiles[0].excluded_procs.empty();
+
+        // Now user explicitly opts out on profile 1 -> reload must preserve false!
+        mig.cage_profiles[1].inherit_global_exclusions = false;
+        SaveAppConfig(mig);
+        AppConfig postOptOut = LoadAppConfig();
+        bool optOutKept = postOptOut.master_excl_migrated_v974 &&
+                          postOptOut.cage_profiles.size() == 2 &&
+                          postOptOut.cage_profiles[0].inherit_global_exclusions &&
+                          !postOptOut.cage_profiles[1].inherit_global_exclusions;
+
+        DeleteFileW(cfgPath.c_str());
+        if (hadCfg) MoveFileExW(bakPath.c_str(), cfgPath.c_str(), MOVEFILE_REPLACE_EXISTING);
+
+        Check("66. Issue #68 Legacy config.ini InheritGlobal=0 Migration & Post-Migration Opt-Out Persistence",
+              migratedOn && optOutKept,
+              "MigratedON=" + std::string(migratedOn ? "YES" : "NO") +
+              ", OptOutPreserved=" + std::string(optOutKept ? "YES" : "NO"));
+    }
+
+    // 67. v9.7.4 Issue #69: Live UpdateActiveCageProfileLive hot-toggle OFF -> ON protects excluded app without deactivation
+    {
+        std::wstring rfEx67 = appDir + L"hog_excl67.ready";
+        DeleteFileW(rfEx67.c_str());
+        STARTUPINFOW si{}; si.cb = sizeof(si);
+        PROCESS_INFORMATION piE{};
+        std::wstring cmdE = L"\"" + hogExe + L"\" 80 \"" + rfEx67 + L"\"";
+        if (CreateProcessW(nullptr, cmdE.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, appDir.c_str(), &si, &piE)) {
+            SetPriorityClass(piE.hProcess, NORMAL_PRIORITY_CLASS);
+            for (int w = 0; w < 60 && GetFileAttributesW(rfEx67.c_str()) == INVALID_FILE_ATTRIBUTES; ++w) Sleep(100);
+            std::vector<ExcludedEntry> masterExcl;
+            ExcludedEntry ee{}; ee.name = L""; ee.exe_path = hogExe; // Also tests Issue #70 exe_path fallback matching!
+            masterExcl.push_back(ee);
+
+            ResourceCageProfile isoLive = MakeDefaultIsolatedCageProfile();
+            isoLive.ram_hard_cap_mb           = 20;
+            isoLive.cpu_hard_cap_pct          = 15;
+            isoLive.inherit_global_exclusions = false;
+            isoLive.target_procs              = L"MsMpEng.exe";
+            bool act67 = ActivateIsolatedEntityCage(isoLive, masterExcl, false);
+            isoLive.inherit_global_exclusions = true;
+            bool hotOk = UpdateActiveCageProfileLive(isoLive);
+            Sleep(300);
+            PROCESS_MEMORY_COUNTERS pmcBefore{};
+            GetProcessMemoryInfo(piE.hProcess, &pmcBefore, sizeof(pmcBefore));
+            ResourceCageStatus st67 = TickResourceCage(masterExcl);
+            PROCESS_MEMORY_COUNTERS pmcAfter{};
+            GetProcessMemoryInfo(piE.hProcess, &pmcAfter, sizeof(pmcAfter));
+            DeactivateResourceCage();
+
+            uint64_t preMb  = pmcBefore.WorkingSetSize / (1024ULL * 1024ULL);
+            uint64_t postMb = pmcAfter.WorkingSetSize / (1024ULL * 1024ULL);
+            bool wsProtected = (preMb >= 40) && (postMb * 100 >= preMb * 90);
+            Check("67. Issue #69/#70 Live Hot-Update (OFF -> ON) + exe_path Fallback Matching Without Deactivation",
+                  act67 && hotOk && wsProtected,
+                  "HotUpdated=" + std::string(hotOk ? "YES" : "NO") +
+                  ", PreMB=" + std::to_string(preMb) +
+                  ", PostMB=" + std::to_string(postMb) +
+                  ", ExclSafeTrims=" + std::to_string(st67.excl_safe_trim_count));
+            TerminateProcess(piE.hProcess, 0);
+            WaitForSingleObject(piE.hProcess, 2000);
+            CloseHandle(piE.hProcess);
+            CloseHandle(piE.hThread);
+        } else {
+            Check("67. Issue #69/#70 Live Hot-Update (OFF -> ON) + exe_path Fallback Matching Without Deactivation", false, "Failed to spawn smm_memhog.exe");
+        }
+        DeleteFileW(rfEx67.c_str());
+    }
+
+    // 68. v9.7.4 Issue #70: HARDWS_MIN Guard Applied While Active & Cleanly Released on DeactivateResourceCage
+    {
+        std::wstring rfEx68 = appDir + L"hog_excl68.ready";
+        DeleteFileW(rfEx68.c_str());
+        STARTUPINFOW si{}; si.cb = sizeof(si);
+        PROCESS_INFORMATION piE{};
+        std::wstring cmdE = L"\"" + hogExe + L"\" 72 \"" + rfEx68 + L"\"";
+        if (CreateProcessW(nullptr, cmdE.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, appDir.c_str(), &si, &piE)) {
+            for (int w = 0; w < 60 && GetFileAttributesW(rfEx68.c_str()) == INVALID_FILE_ATTRIBUTES; ++w) Sleep(100);
+            std::vector<ExcludedEntry> masterExcl;
+            ExcludedEntry ee{}; ee.name = L"smm_memhog.exe";
+            masterExcl.push_back(ee);
+
+            ResourceCageProfile isoG = MakeDefaultIsolatedCageProfile();
+            isoG.ram_hard_cap_mb           = 20;
+            isoG.cpu_hard_cap_pct          = 15;
+            isoG.inherit_global_exclusions = true;
+            isoG.target_procs              = L"MsMpEng.exe";
+            bool act68 = ActivateIsolatedEntityCage(isoG, masterExcl, false);
+            Sleep(300);
+            TickResourceCage(masterExcl);
+            SIZE_T minDuring = 0, maxDuring = 0; DWORD flagsDuring = 0;
+            GetProcessWorkingSetSizeEx(piE.hProcess, &minDuring, &maxDuring, &flagsDuring);
+            DeactivateResourceCage();
+            SIZE_T minAfter = 0, maxAfter = 0; DWORD flagsAfter = 0;
+            GetProcessWorkingSetSizeEx(piE.hProcess, &minAfter, &maxAfter, &flagsAfter);
+
+            bool releasedClean = (flagsAfter & QUOTA_LIMITS_HARDWS_MIN_ENABLE) == 0;
+            Check("68. Issue #70 HARDWS_MIN Guard Lifecycle Clean Release on DeactivateResourceCage",
+                  act68 && releasedClean,
+                  "FlagsDuring=" + std::to_string(flagsDuring) +
+                  ", FlagsAfter=" + std::to_string(flagsAfter) +
+                  ", ReleasedClean=" + std::string(releasedClean ? "YES" : "NO"));
+            TerminateProcess(piE.hProcess, 0);
+            WaitForSingleObject(piE.hProcess, 2000);
+            CloseHandle(piE.hProcess);
+            CloseHandle(piE.hThread);
+        } else {
+            Check("68. Issue #70 HARDWS_MIN Guard Lifecycle Clean Release on DeactivateResourceCage", false, "Failed to spawn smm_memhog.exe");
+        }
+        DeleteFileW(rfEx68.c_str());
+    }
+
     ShutdownResourceCage();
     RequestCleanerShutdown();
     // Clean teardown

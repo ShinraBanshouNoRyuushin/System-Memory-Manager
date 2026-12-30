@@ -176,6 +176,7 @@ AppConfig LoadAppConfig() {
     c.active_cage_mode        = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"ResourceCage", L"ActiveCageMode", 0, path.c_str())), 0, 1);
     int cageCnt = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"ResourceCage", L"Count", 0, path.c_str())), 0, 32);
     c.active_cage_profile_idx = static_cast<int>(GetPrivateProfileIntW(L"ResourceCage", L"ActiveIndex", 0, path.c_str()));
+    c.master_excl_migrated_v974 = GetPrivateProfileIntW(L"ResourceCage", L"MasterExclShieldMigratedV974", 0, path.c_str()) != 0;
     c.cage_profiles.clear();
     for (int i = 0; i < cageCnt; ++i) {
         std::wstring sec = L"CageProfile" + std::to_wstring(i);
@@ -213,6 +214,22 @@ AppConfig LoadAppConfig() {
     }
     if (c.active_cage_profile_idx < 0 || c.active_cage_profile_idx >= static_cast<int>(c.cage_profiles.size())) {
         c.active_cage_profile_idx = 0;
+    }
+    // v9.7.4 Issue #68: One-time migration for legacy v9.7.0-v9.7.2 config.ini files that persisted
+    // InheritGlobal=0 (especially on Isolated profiles where chkCageInherit was previously hidden).
+    if (!c.master_excl_migrated_v974) {
+        bool migratedAny = false;
+        for (auto& p : c.cage_profiles) {
+            if (!p.inherit_global_exclusions) { p.inherit_global_exclusions = true; migratedAny = true; }
+            if (!p.excluded_procs.empty())    { p.excluded_procs.clear(); migratedAny = true; }
+        }
+        c.master_excl_migrated_v974 = true;
+        if (cageCnt > 0 && GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            SaveAppConfig(c);
+            LogEvent(LogLevel::INFO, L"CONFIG",
+                     L"v9.7.4 Migration (Issue #68): Upgraded legacy Resource Cage profile(s) -> MasterExclShield=ON (Migrated=" +
+                     std::wstring(migratedAny ? L"YES" : L"NO") + L")");
+        }
     }
 
     SetActiveLogLevel(static_cast<LogLevel>(c.log_level));
@@ -318,6 +335,7 @@ void SaveAppConfig(const AppConfig& c) {
     putI(L"ResourceCage", L"ActiveCageMode", c.active_cage_mode);
     WritePrivateProfileStringW(L"ResourceCage", L"Count", std::to_wstring(c.cage_profiles.size()).c_str(), path.c_str());
     WritePrivateProfileStringW(L"ResourceCage", L"ActiveIndex", std::to_wstring(c.active_cage_profile_idx).c_str(), path.c_str());
+    putB(L"ResourceCage", L"MasterExclShieldMigratedV974", c.master_excl_migrated_v974);
     for (size_t i = 0; i < c.cage_profiles.size(); ++i) {
         const auto& p = c.cage_profiles[i];
         std::wstring sec = L"CageProfile" + std::to_wstring(i);

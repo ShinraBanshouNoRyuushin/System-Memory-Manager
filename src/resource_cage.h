@@ -137,6 +137,7 @@ bool ActivateIsolatedEntityCage(const ResourceCageProfile& profile,
                                 const std::vector<ExcludedEntry>& global_excluded,
                                 bool auto_triggered = false,
                                 bool async_initial_tick = false);
+bool UpdateActiveCageProfileLive(const ResourceCageProfile& profile);
 void DeactivateResourceCage();
 bool IsResourceCageActive();
 bool IsSystemWideCageActive();
