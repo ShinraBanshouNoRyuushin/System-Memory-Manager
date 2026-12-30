@@ -6,9 +6,7 @@
 
 namespace smm {
 
-namespace {
 std::wstring ConfigFilePath() { return GetAppDirectory() + L"config.ini"; }
-}
 
 AppConfig LoadAppConfig() {
     AppConfig c{};
