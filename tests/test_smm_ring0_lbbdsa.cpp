@@ -759,7 +759,8 @@ int wmain() {
                        !IsCriticalOsUncagedProcess(105, L"chrome.exe");
         ResourceCageProfile gp = MakeDefaultGamingCageProfile();
         gp.inherit_global_exclusions = true;
-        std::vector<ExcludedEntry> gEx42 = { { L"Client-Win64-Shipping.exe", L"", L"" } };
+        ExcludedEntry e42a{}; e42a.name = L"Client-Win64-Shipping.exe";
+        std::vector<ExcludedEntry> gEx42 = { e42a };
         std::vector<CageProcNode> tree = {
             { 1000, 4,    L"explorer.exe",              50000000ULL, CageRole::CAGED },
             { 2000, 1000, L"chrome.exe",               400000000ULL, CageRole::CAGED }, // Child of explorer -> MUST stay CAGED
@@ -775,7 +776,8 @@ int wmain() {
                       (tree[3].role == CageRole::EXCLUDED_INHERITED) &&
                       (tree[4].role == CageRole::EXCLUDED_INHERITED) &&
                       (tree[5].role == CageRole::CAGED);
-        gEx42.push_back({ L"vgtray.exe", L"", L"" });
+        ExcludedEntry e42b{}; e42b.name = L"vgtray.exe";
+        gEx42.push_back(e42b);
         ClassifyProcessesForCage(tree, gp, gEx42);
         bool manualOk = (tree[5].role == CageRole::EXCLUDED_DIRECT);
         Check("42. Issue #43 OS Critical Shield Manifest + Parent-Child Exclusion Inheritance & Explorer Boundary",

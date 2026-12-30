@@ -1310,7 +1310,6 @@ ResourceCageStatus TickResourceCage(const std::vector<ExcludedEntry>& global_exc
     }
     uint64_t drainModBytes    = sysStats.modified_bytes;
     uint64_t drainCompBytes   = sysStats.comp_ws_bytes;
-    uint64_t drainCacheBytes  = sysStats.cache_bytes;
     int trimmedNow = 0;
 
     ResourceCageStatus outStatus{};
