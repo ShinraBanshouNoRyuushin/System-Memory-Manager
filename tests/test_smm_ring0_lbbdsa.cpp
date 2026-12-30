@@ -758,8 +758,8 @@ int wmain() {
                        IsCriticalOsUncagedProcess(104, L"SystemMemoryManager.exe") &&
                        !IsCriticalOsUncagedProcess(105, L"chrome.exe");
         ResourceCageProfile gp = MakeDefaultGamingCageProfile();
-        gp.excluded_procs = L"Client-Win64-Shipping.exe"; // Only game excluded; vgtray.exe NOT excluded yet
-        gp.inherit_global_exclusions = false;
+        gp.inherit_global_exclusions = true;
+        std::vector<ExcludedEntry> gEx42 = { { L"Client-Win64-Shipping.exe", L"", L"" } };
         std::vector<CageProcNode> tree = {
             { 1000, 4,    L"explorer.exe",              50000000ULL, CageRole::CAGED },
             { 2000, 1000, L"chrome.exe",               400000000ULL, CageRole::CAGED }, // Child of explorer -> MUST stay CAGED
@@ -768,15 +768,15 @@ int wmain() {
             { 3002, 3001, L"GameWebViewGrandchild.exe", 40000000ULL, CageRole::CAGED }, // Grandchild -> MUST inherit
             { 4000, 1000, L"vgtray.exe",                30000000ULL, CageRole::CAGED }, // Discrete external -> CAGED until listed
         };
-        ClassifyProcessesForCage(tree, gp, {});
+        ClassifyProcessesForCage(tree, gp, gEx42);
         bool treeOk = (tree[0].role == CageRole::OS_CRITICAL) &&
                       (tree[1].role == CageRole::CAGED) &&
                       (tree[2].role == CageRole::EXCLUDED_DIRECT) &&
                       (tree[3].role == CageRole::EXCLUDED_INHERITED) &&
                       (tree[4].role == CageRole::EXCLUDED_INHERITED) &&
                       (tree[5].role == CageRole::CAGED);
-        gp.excluded_procs = L"Client-Win64-Shipping.exe;vgtray.exe";
-        ClassifyProcessesForCage(tree, gp, {});
+        gEx42.push_back({ L"vgtray.exe", L"", L"" });
+        ClassifyProcessesForCage(tree, gp, gEx42);
         bool manualOk = (tree[5].role == CageRole::EXCLUDED_DIRECT);
         Check("42. Issue #43 OS Critical Shield Manifest + Parent-Child Exclusion Inheritance & Explorer Boundary",
               hasCore && treeOk && manualOk,
@@ -1635,6 +1635,145 @@ int wmain() {
             Check("62. Issue #64 Zero False-Positive PPL Tagging on Normal Caged Processes", false, "Failed to spawn smm_memhog.exe");
         }
         DeleteFileW(rfPpl.c_str());
+    }
+
+
+    // 63. v9.7.3 Issue #65: Master Global Exclusion Shield protects excluded app from BOTH RAM Drain & CPU Hard Cap in System-Wide Cage
+    {
+        std::wstring rfEx63 = appDir + L"hog_excl63.ready";
+        DeleteFileW(rfEx63.c_str());
+        STARTUPINFOW si{}; si.cb = sizeof(si);
+        PROCESS_INFORMATION piE{};
+        std::wstring cmdE = L"\"" + hogExe + L"\" 96 \"" + rfEx63 + L"\"";
+        if (CreateProcessW(nullptr, cmdE.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, appDir.c_str(), &si, &piE)) {
+            SetPriorityClass(piE.hProcess, NORMAL_PRIORITY_CLASS);
+            for (int w = 0; w < 60 && GetFileAttributesW(rfEx63.c_str()) == INVALID_FILE_ATTRIBUTES; ++w) Sleep(100);
+            PROCESS_MEMORY_COUNTERS pmcBefore{};
+            GetProcessMemoryInfo(piE.hProcess, &pmcBefore, sizeof(pmcBefore));
+            std::vector<ExcludedEntry> masterExcl;
+            ExcludedEntry ee{}; ee.name = L"smm_memhog.exe";
+            masterExcl.push_back(ee);
+
+            ResourceCageProfile sysProf = MakeDefaultGamingCageProfile();
+            sysProf.ram_hard_cap_mb           = 256;
+            sysProf.cpu_hard_cap_pct          = 10;
+            sysProf.inherit_global_exclusions = true;
+            bool act63 = ActivateSystemWideCage(sysProf, masterExcl, false);
+            Sleep(300);
+            ResourceCageStatus st63 = TickResourceCage(masterExcl);
+            PROCESS_MEMORY_COUNTERS pmcDuring{};
+            GetProcessMemoryInfo(piE.hProcess, &pmcDuring, sizeof(pmcDuring));
+            DWORD prioDuring = GetPriorityClass(piE.hProcess);
+            DeactivateResourceCage();
+
+            uint64_t preMb  = pmcBefore.WorkingSetSize / (1024ULL * 1024ULL);
+            uint64_t postMb = pmcDuring.WorkingSetSize / (1024ULL * 1024ULL);
+            bool wsKept     = (preMb >= 64) && (postMb * 100 >= preMb * 90);
+            bool prioKept   = (prioDuring == NORMAL_PRIORITY_CLASS);
+            bool exclSeen   = (st63.excluded_direct_count >= 1);
+            Check("63. Issue #65 System-Wide Master Global Exclusion Shield (0% RAM Eviction & 0% CPU/Prio Cap)",
+                  act63 && wsKept && prioKept && exclSeen,
+                  "PreMB=" + std::to_string(preMb) +
+                  ", PostMB=" + std::to_string(postMb) +
+                  ", PrioNormal=" + std::string(prioKept ? "YES" : "NO") +
+                  ", ExclDirect=" + std::to_string(st63.excluded_direct_count) +
+                  ", ExclSafeTrims=" + std::to_string(st63.excl_safe_trim_count));
+            TerminateProcess(piE.hProcess, 0);
+            WaitForSingleObject(piE.hProcess, 2000);
+            CloseHandle(piE.hProcess);
+            CloseHandle(piE.hThread);
+        } else {
+            Check("63. Issue #65 System-Wide Master Global Exclusion Shield (0% RAM Eviction & 0% CPU/Prio Cap)", false, "Failed to spawn smm_memhog.exe");
+        }
+        DeleteFileW(rfEx63.c_str());
+    }
+
+    // 64. v9.7.3 Issue #66: Isolated Entity Cage respects Master Global Exclusion List (ON = 100% immune even if targeted)
+    {
+        std::wstring rfEx64 = appDir + L"hog_excl64.ready";
+        DeleteFileW(rfEx64.c_str());
+        STARTUPINFOW si{}; si.cb = sizeof(si);
+        PROCESS_INFORMATION piE{};
+        std::wstring cmdE = L"\"" + hogExe + L"\" 80 \"" + rfEx64 + L"\"";
+        if (CreateProcessW(nullptr, cmdE.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, appDir.c_str(), &si, &piE)) {
+            SetPriorityClass(piE.hProcess, NORMAL_PRIORITY_CLASS);
+            for (int w = 0; w < 60 && GetFileAttributesW(rfEx64.c_str()) == INVALID_FILE_ATTRIBUTES; ++w) Sleep(100);
+            PROCESS_MEMORY_COUNTERS pmcBefore{};
+            GetProcessMemoryInfo(piE.hProcess, &pmcBefore, sizeof(pmcBefore));
+            std::vector<ExcludedEntry> masterExcl;
+            ExcludedEntry ee{}; ee.name = L"smm_memhog.exe";
+            masterExcl.push_back(ee);
+
+            ResourceCageProfile isoEx = MakeDefaultIsolatedCageProfile();
+            isoEx.ram_hard_cap_mb           = 20;
+            isoEx.cpu_hard_cap_pct          = 10;
+            isoEx.inherit_global_exclusions = true;
+            isoEx.target_procs              = L"smm_memhog.exe;MsMpEng.exe";
+            bool act64 = ActivateIsolatedEntityCage(isoEx, masterExcl, false);
+            Sleep(300);
+            ResourceCageStatus st64 = TickResourceCage(masterExcl);
+            PROCESS_MEMORY_COUNTERS pmcDuring{};
+            GetProcessMemoryInfo(piE.hProcess, &pmcDuring, sizeof(pmcDuring));
+            DWORD prioDuring = GetPriorityClass(piE.hProcess);
+            DeactivateResourceCage();
+
+            uint64_t preMb  = pmcBefore.WorkingSetSize / (1024ULL * 1024ULL);
+            uint64_t postMb = pmcDuring.WorkingSetSize / (1024ULL * 1024ULL);
+            bool wsKept     = (preMb >= 50) && (postMb * 100 >= preMb * 90);
+            bool prioKept   = (prioDuring == NORMAL_PRIORITY_CLASS);
+            Check("64. Issue #66 Isolated Cage Respects Master Global Exclusion List (ON -> 0% RAM/CPU Cap + Bypassed Global WS Empty)",
+                  act64 && wsKept && prioKept,
+                  "PreMB=" + std::to_string(preMb) +
+                  ", PostMB=" + std::to_string(postMb) +
+                  ", PrioNormal=" + std::string(prioKept ? "YES" : "NO") +
+                  ", ExclSafeTrims=" + std::to_string(st64.excl_safe_trim_count));
+            TerminateProcess(piE.hProcess, 0);
+            WaitForSingleObject(piE.hProcess, 2000);
+            CloseHandle(piE.hProcess);
+            CloseHandle(piE.hThread);
+        } else {
+            Check("64. Issue #66 Isolated Cage Respects Master Global Exclusion List (ON -> 0% RAM/CPU Cap + Bypassed Global WS Empty)", false, "Failed to spawn smm_memhog.exe");
+        }
+        DeleteFileW(rfEx64.c_str());
+    }
+
+    // 65. v9.7.3 Issue #66/#67: Isolated Cage Master Exclusion Checkbox OFF -> Caging applies normally
+    {
+        std::wstring rfEx65 = appDir + L"hog_excl65.ready";
+        DeleteFileW(rfEx65.c_str());
+        STARTUPINFOW si{}; si.cb = sizeof(si);
+        PROCESS_INFORMATION piE{};
+        std::wstring cmdE = L"\"" + hogExe + L"\" 64 \"" + rfEx65 + L"\"";
+        if (CreateProcessW(nullptr, cmdE.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, appDir.c_str(), &si, &piE)) {
+            SetPriorityClass(piE.hProcess, NORMAL_PRIORITY_CLASS);
+            for (int w = 0; w < 60 && GetFileAttributesW(rfEx65.c_str()) == INVALID_FILE_ATTRIBUTES; ++w) Sleep(100);
+            std::vector<ExcludedEntry> masterExcl;
+            ExcludedEntry ee{}; ee.name = L"smm_memhog.exe";
+            masterExcl.push_back(ee);
+
+            ResourceCageProfile isoOff = MakeDefaultIsolatedCageProfile();
+            isoOff.ram_hard_cap_mb           = 20;
+            isoOff.cpu_hard_cap_pct          = 15;
+            isoOff.inherit_global_exclusions = false;
+            isoOff.target_procs              = L"smm_memhog.exe";
+            bool act65 = ActivateIsolatedEntityCage(isoOff, masterExcl, false);
+            Sleep(300);
+            ResourceCageStatus st65 = TickResourceCage(masterExcl);
+            DeactivateResourceCage();
+
+            bool cagedNow = (st65.caged_count >= 1) && (st65.ws_throttled_count >= 1);
+            Check("65. Issue #66/#67 Isolated Cage Master Exclusion Toggle OFF -> Target Caged Normally",
+                  act65 && cagedNow,
+                  "CagedCount=" + std::to_string(st65.caged_count) +
+                  ", WsThrottled=" + std::to_string(st65.ws_throttled_count));
+            TerminateProcess(piE.hProcess, 0);
+            WaitForSingleObject(piE.hProcess, 2000);
+            CloseHandle(piE.hProcess);
+            CloseHandle(piE.hThread);
+        } else {
+            Check("65. Issue #66/#67 Isolated Cage Master Exclusion Toggle OFF -> Target Caged Normally", false, "Failed to spawn smm_memhog.exe");
+        }
+        DeleteFileW(rfEx65.c_str());
     }
 
     ShutdownResourceCage();

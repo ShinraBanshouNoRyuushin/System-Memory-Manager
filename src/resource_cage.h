@@ -27,11 +27,11 @@ struct ResourceCageProfile {
     uint32_t     cpu_hard_cap_pct             = 10;    // Aggregate CPU hard cap via Windows Job Object
     bool         pin_to_ecores                = true;  // Pin caged Job to Efficiency cores on hybrid CPUs (no-op on uniform CPUs)
     bool         lower_priority_io            = true;  // BELOW_NORMAL_PRIORITY_CLASS + Low I/O + PagePriority=2 (anti-freeze)
-    bool         inherit_global_exclusions    = true;  // Inherit Tab 4 global Exclusion Shield list (System-Wide mode)
+    bool         inherit_global_exclusions    = true;  // Master Global Exclusion Shield (Tab 4): bypasses RAM clean/cage, drain & CPU cap in BOTH modes
     bool         include_kernel_pools_in_cap  = true;  // Aggressive OS overhead drain (System-Wide mode only)
     bool         auto_trigger                 = false; // Auto-activate when any trigger_procs exe runs; auto-release on exit
     bool         include_target_children      = true;  // Isolated mode: also cage child processes spawned by target_procs
-    std::wstring excluded_procs               = L"GenshinImpact.exe;Client-Win64-Shipping.exe;KRSDKExternal.exe;KRWebClient.exe;KRWebRender.exe;InstantReplay.exe;ffmpeg.exe;obs64.exe;vgc.exe;vgtray.exe";
+    std::wstring excluded_procs               = L"";   // Retired in v9.7.3 (Global Exclusion List Tab 4 is now the single Master Exclusion Shield)
     std::wstring target_procs                 = L"";   // Isolated mode: semicolon-separated exe names to cage exclusively
     std::wstring trigger_procs                = L"GenshinImpact.exe;Client-Win64-Shipping.exe;Cyberpunk2077.exe;witcher3.exe;cs2.exe";
     std::vector<IsolatedEntityRule> isolated_rules; // Isolated mode: per-entity RAM/CPU hard limits + custom_pinned mark
@@ -84,6 +84,7 @@ struct ResourceCageStatus {
     uint32_t     comp_trim_count          = 0;
     uint32_t     standby_purge_count      = 0;
     uint32_t     ppl_ring0_trim_count     = 0;
+    uint32_t     excl_safe_trim_count     = 0;
     DWORD_PTR    ecore_affinity_mask      = 0;
     bool         ecore_pinned             = false;
     uint32_t     verified_job_cpu_rate    = 0; // In 1/100th percent (e.g., 1000 = 10.00%)

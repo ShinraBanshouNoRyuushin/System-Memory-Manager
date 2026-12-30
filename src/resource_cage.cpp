@@ -152,6 +152,7 @@ uint32_t                           g_mod_flush_count        = 0;
 uint32_t                           g_comp_trim_count        = 0;
 uint32_t                           g_standby_purge_count    = 0;
 uint32_t                           g_ppl_ring0_trim_count   = 0;
+uint32_t                           g_excl_safe_trim_count   = 0;
 std::atomic<bool>                  g_cage_shutdown{false};
 std::atomic<bool>                  g_cage_active_atomic{false};
 std::atomic<int>                   g_cage_mode_atomic{0}; // 0=SYSTEM_WIDE, 1=ISOLATED_ENTITIES
@@ -203,6 +204,39 @@ bool EmptyWorkingSetsRing0Direct() {
     ULONG cmd = kMemoryEmptyWorkingSetsCmd;
     LONG st = fn(kSystemMemoryListInfo, &cmd, sizeof(cmd));
     return st >= 0;
+}
+
+// v9.7.3 Issue #65: Protect Globally Excluded PIDs with HARDWS_MIN floor against passive OS aging
+// during Modified/Standby drains, and run Exclusion-Safe per-PID working-set trimming on all other
+// non-excluded processes instead of indiscriminate global MemoryEmptyWorkingSets (cmd=2).
+void GuardExcludedWorkingSetsForCage(const std::vector<std::pair<DWORD, uint64_t>>& exclPids, uint64_t physTotal) {
+    if (exclPids.empty() || physTotal == 0) return;
+    for (const auto& ep : exclPids) {
+        if (ep.first <= 4 || ep.second == 0) continue;
+        if (ep.second >= (physTotal * 45ULL) / 100ULL) continue;
+        HANDLE hEx = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_QUOTA, FALSE, ep.first);
+        if (!hEx) continue;
+        SIZE_T minWs = static_cast<SIZE_T>(ep.second);
+        SIZE_T maxWs = static_cast<SIZE_T>(std::min<uint64_t>(physTotal / 2ULL, ep.second + 128ULL * 1024ULL * 1024ULL));
+        SetProcessWorkingSetSizeEx(hEx, minWs, maxWs, QUOTA_LIMITS_HARDWS_MIN_ENABLE);
+        CloseHandle(hEx);
+    }
+}
+
+int TrimNonExcludedWorkingSetsForCage(const std::vector<DWORD>& drainablePids) {
+    int trimmed = 0;
+    DWORD selfPid = GetCurrentProcessId();
+    for (DWORD pid : drainablePids) {
+        if (pid <= 4 || pid == selfPid) continue;
+        HANDLE hP = OpenProcess(PROCESS_SET_QUOTA | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+        if (!hP) hP = OpenProcess(PROCESS_SET_QUOTA, FALSE, pid);
+        if (!hP) continue;
+        if (SetProcessWorkingSetSizeEx(hP, static_cast<SIZE_T>(-1), static_cast<SIZE_T>(-1), 0)) {
+            ++trimmed;
+        }
+        CloseHandle(hP);
+    }
+    return trimmed;
 }
 
 // v9.6.3 Anti-Freeze: Use Low (1) instead of VeryLow (0) and MEMORY_PRIORITY_LOW (2) instead of 1
@@ -829,17 +863,35 @@ void ClassifyProcessesForCage(std::vector<CageProcNode>& nodes,
         nodes[i].role = (profile.mode == CageMode::ISOLATED_ENTITIES) ? CageRole::EXCLUDED_DIRECT : CageRole::CAGED;
     }
 
+    // v9.7.3 Issues #66/#67: Global Exclusion List (Tab 4) is the single Master Exclusion Shield
+    // for BOTH System-Wide and Isolated Entity modes whenever inherit_global_exclusions == true.
+    std::unordered_set<std::wstring> masterExclNames;
+    if (profile.inherit_global_exclusions) {
+        for (const auto& ge : global_excluded) {
+            std::wstring low = ToLowerTrim(ge.name);
+            if (!low.empty()) masterExclNames.insert(low);
+        }
+    }
+
     if (profile.mode == CageMode::ISOLATED_ENTITIES) {
         // Isolated Entity Mode: ONLY target_procs (+ optional child descendants) are CAGED.
-        // OS Critical / Peripheral HID Shield is ALWAYS protected even if accidentally listed.
+        // OS Critical / Peripheral HID Shield is ALWAYS protected, and Master Global Exclusion List
+        // (direct + child-inherited) ALWAYS overrides caging when inherit_global_exclusions == true.
         std::unordered_set<std::wstring> targetNames = SplitExeListLower(profile.target_procs);
         std::unordered_set<DWORD> directTargetPids;
+        std::unordered_set<DWORD> masterExclPids;
         for (auto& n : nodes) {
             if (IsBsodOrHidCriticalProcess(n.pid, n.exe_name)) {
                 n.role = CageRole::OS_CRITICAL;
                 continue;
             }
-            if (targetNames.find(ToLowerTrim(n.exe_name)) != targetNames.end()) {
+            std::wstring lowExe = ToLowerTrim(n.exe_name);
+            if (profile.inherit_global_exclusions && masterExclNames.find(lowExe) != masterExclNames.end()) {
+                n.role = CageRole::EXCLUDED_DIRECT;
+                masterExclPids.insert(n.pid);
+                continue;
+            }
+            if (targetNames.find(lowExe) != targetNames.end()) {
                 n.role = CageRole::CAGED;
                 directTargetPids.insert(n.pid);
             }
@@ -847,10 +899,39 @@ void ClassifyProcessesForCage(std::vector<CageProcNode>& nodes,
         if (profile.include_target_children && !directTargetPids.empty()) {
             for (auto& n : nodes) {
                 if (n.role != CageRole::EXCLUDED_DIRECT) continue;
+                if (masterExclPids.find(n.pid) != masterExclPids.end()) continue;
+                DWORD curParent = n.parent_pid;
+                bool hasExclAncestor = false;
+                bool hasTargetAncestor = false;
+                for (int depth = 0; depth < 32 && curParent > 4; ++depth) {
+                    if (masterExclPids.find(curParent) != masterExclPids.end()) {
+                        hasExclAncestor = true;
+                        break;
+                    }
+                    if (directTargetPids.find(curParent) != directTargetPids.end()) {
+                        hasTargetAncestor = true;
+                    }
+                    auto pit = pidToIdx.find(curParent);
+                    if (pit == pidToIdx.end()) break;
+                    const auto& pNode = nodes[pit->second];
+                    if (pNode.role == CageRole::OS_CRITICAL) break;
+                    if (pNode.pid == pNode.parent_pid) break;
+                    curParent = pNode.parent_pid;
+                }
+                if (hasExclAncestor) {
+                    n.role = CageRole::EXCLUDED_INHERITED;
+                } else if (hasTargetAncestor) {
+                    n.role = CageRole::CAGED;
+                }
+            }
+        }
+        if (profile.inherit_global_exclusions && !masterExclPids.empty()) {
+            for (auto& n : nodes) {
+                if (n.role != CageRole::CAGED) continue;
                 DWORD curParent = n.parent_pid;
                 for (int depth = 0; depth < 32 && curParent > 4; ++depth) {
-                    if (directTargetPids.find(curParent) != directTargetPids.end()) {
-                        n.role = CageRole::CAGED;
+                    if (masterExclPids.find(curParent) != masterExclPids.end()) {
+                        n.role = CageRole::EXCLUDED_INHERITED;
                         break;
                     }
                     auto pit = pidToIdx.find(curParent);
@@ -865,14 +946,8 @@ void ClassifyProcessesForCage(std::vector<CageProcNode>& nodes,
         return;
     }
 
-    // System-Wide Mode: Cage everything except OS Critical / HID Shield and user exclusions
-    std::unordered_set<std::wstring> exclNames = SplitExeListLower(profile.excluded_procs);
-    if (profile.inherit_global_exclusions) {
-        for (const auto& ge : global_excluded) {
-            std::wstring low = ToLowerTrim(ge.name);
-            if (!low.empty()) exclNames.insert(low);
-        }
-    }
+    // System-Wide Mode: Cage everything except OS Critical / HID Shield and Master Global Exclusion List
+    const std::unordered_set<std::wstring>& exclNames = masterExclNames;
 
     std::unordered_set<DWORD> directExcludedPids;
     for (auto& n : nodes) {
@@ -916,7 +991,7 @@ ResourceCageProfile MakeDefaultIsolatedCageProfile() {
     p.cpu_hard_cap_pct            = 15;
     p.pin_to_ecores               = true;
     p.lower_priority_io           = true;
-    p.inherit_global_exclusions   = false;
+    p.inherit_global_exclusions   = true;
     p.include_kernel_pools_in_cap = false;
     p.auto_trigger                = false;
     p.include_target_children     = true;
@@ -1072,6 +1147,7 @@ bool ActivateResourceCage(const ResourceCageProfile& profile,
         g_comp_trim_count         = 0;
         g_standby_purge_count     = 0;
         g_ppl_ring0_trim_count    = 0;
+        g_excl_safe_trim_count    = 0;
         g_cage_status             = ResourceCageStatus{};
         g_cage_status.active      = true;
         g_cage_status.active_mode = profile.mode;
@@ -1192,6 +1268,46 @@ ResourceCageStatus TickResourceCage(const std::vector<ExcludedEntry>& global_exc
     bool triggerPplWsTrim     = false;
     uint32_t pplCompCapMb     = 64;
     std::wstring pplTrimLogNames;
+    std::vector<std::pair<DWORD, uint64_t>> activeMasterExclPids;
+    std::vector<DWORD> drainableOtherPids;
+    std::unordered_set<std::wstring> masterExclSetLower;
+    if (profCopy.inherit_global_exclusions) {
+        for (const auto& ge : global_excluded) {
+            std::wstring low = ToLowerTrim(ge.name);
+            if (!low.empty()) masterExclSetLower.insert(low);
+        }
+    }
+    if (profCopy.inherit_global_exclusions && !masterExclSetLower.empty()) {
+        std::unordered_set<DWORD> masterDirectPids;
+        std::unordered_map<DWORD, DWORD> pidToParent;
+        for (const auto& n : nodes) {
+            pidToParent[n.pid] = n.parent_pid;
+            if (masterExclSetLower.find(ToLowerTrim(n.exe_name)) != masterExclSetLower.end()) {
+                masterDirectPids.insert(n.pid);
+            }
+        }
+        std::unordered_set<DWORD> masterAllPids = masterDirectPids;
+        for (const auto& n : nodes) {
+            if (masterAllPids.find(n.pid) != masterAllPids.end()) continue;
+            DWORD curP = n.parent_pid;
+            for (int depth = 0; depth < 32 && curP > 4; ++depth) {
+                if (masterDirectPids.find(curP) != masterDirectPids.end()) {
+                    masterAllPids.insert(n.pid);
+                    break;
+                }
+                auto it = pidToParent.find(curP);
+                if (it == pidToParent.end() || it->second == curP) break;
+                curP = it->second;
+            }
+        }
+        for (const auto& n : nodes) {
+            if (masterAllPids.find(n.pid) != masterAllPids.end()) {
+                activeMasterExclPids.push_back({ n.pid, n.ws_bytes });
+            } else if (n.role != CageRole::OS_CRITICAL && n.pid > 4) {
+                drainableOtherPids.push_back(n.pid);
+            }
+        }
+    }
     uint64_t drainModBytes    = sysStats.modified_bytes;
     uint64_t drainCompBytes   = sysStats.comp_ws_bytes;
     uint64_t drainCacheBytes  = sysStats.cache_bytes;
@@ -1600,6 +1716,7 @@ ResourceCageStatus TickResourceCage(const std::vector<ExcludedEntry>& global_exc
         g_cage_status.comp_trim_count          = g_comp_trim_count;
         g_cage_status.standby_purge_count      = g_standby_purge_count;
         g_cage_status.ppl_ring0_trim_count     = g_ppl_ring0_trim_count;
+        g_cage_status.excl_safe_trim_count     = g_excl_safe_trim_count;
         g_cage_status.last_tick_ms             = nowMs;
         outStatus = g_cage_status;
 
@@ -1622,31 +1739,52 @@ ResourceCageStatus TickResourceCage(const std::vector<ExcludedEntry>& global_exc
         }
     }
 
-    // 2.5. Execute Ring-0 PPL Fallback Caging OUTSIDE the mutex (Issue #61, strictly epoch-guarded)
+    // 2.5. Execute Ring-0 PPL Fallback Caging OUTSIDE the mutex (Issues #61/#65, strictly epoch-guarded)
+    bool protectMasterExcl = profCopy.inherit_global_exclusions && !activeMasterExclPids.empty();
     if ((triggerPplCompTrim || triggerPplWsTrim) &&
         g_cage_active_atomic.load(std::memory_order_acquire) &&
         g_cage_generation.load(std::memory_order_acquire) == myGen) {
-        bool didPplComp = false;
-        bool didPplWs   = false;
+        bool didPplComp     = false;
+        bool didPplWs       = false;
+        bool didExclSafeWs  = false;
+        int  exclSafeTrimmed = 0;
+        if (protectMasterExcl) {
+            GuardExcludedWorkingSetsForCage(activeMasterExclPids, sysStats.phys_total);
+        }
         if (triggerPplCompTrim && g_cage_generation.load(std::memory_order_acquire) == myGen) {
             if (ForceTrimCompressionStoreForCage(pplCompCapMb)) didPplComp = true;
         }
         if (triggerPplWsTrim && g_cage_generation.load(std::memory_order_acquire) == myGen) {
-            if (EmptyWorkingSetsRing0Direct()) didPplWs = true;
+            if (protectMasterExcl) {
+                exclSafeTrimmed = TrimNonExcludedWorkingSetsForCage(drainableOtherPids);
+                didExclSafeWs = true;
+            } else {
+                if (EmptyWorkingSetsRing0Direct()) didPplWs = true;
+            }
         }
-        if (didPplComp || didPplWs) {
+        if (didPplComp || didPplWs || didExclSafeWs) {
             std::lock_guard<std::mutex> lk(g_cage_mtx);
             if (g_cage_active && g_cage_generation.load(std::memory_order_acquire) == myGen) {
                 if (didPplComp) ++g_comp_trim_count;
-                ++g_ppl_ring0_trim_count;
+                if (didPplWs || didPplComp) ++g_ppl_ring0_trim_count;
+                if (didExclSafeWs) ++g_excl_safe_trim_count;
                 g_cage_status.comp_trim_count      = g_comp_trim_count;
                 g_cage_status.ppl_ring0_trim_count = g_ppl_ring0_trim_count;
+                g_cage_status.excl_safe_trim_count = g_excl_safe_trim_count;
                 outStatus = g_cage_status;
-                LogEvent(LogLevel::INFO, L"CAGE",
-                         L"Ring-0 PPL Fallback Caging executed for [" + pplTrimLogNames +
-                         L"] | CompTrim=" + std::wstring(didPplComp ? L"YES" : L"NO") +
-                         L" | Ring0WsEmpty=" + std::wstring(didPplWs ? L"YES" : L"NO") +
-                         L" | TotalPplTrims=" + std::to_wstring(g_ppl_ring0_trim_count));
+                if (didExclSafeWs) {
+                    LogEvent(LogLevel::INFO, L"CAGE",
+                             L"Exclusion-Safe Parallel WS Drain executed (bypassed global MemoryEmptyWorkingSets to protect " +
+                             std::to_wstring(activeMasterExclPids.size()) + L" Master-Excluded PID(s)) | TrimmedOtherProcs=" +
+                             std::to_wstring(exclSafeTrimmed) + L" | CompTrim=" + std::wstring(didPplComp ? L"YES" : L"NO") +
+                             L" | ExclSafeTrims=" + std::to_wstring(g_excl_safe_trim_count));
+                } else {
+                    LogEvent(LogLevel::INFO, L"CAGE",
+                             L"Ring-0 PPL Fallback Caging executed for [" + pplTrimLogNames +
+                             L"] | CompTrim=" + std::wstring(didPplComp ? L"YES" : L"NO") +
+                             L" | Ring0WsEmpty=" + std::wstring(didPplWs ? L"YES" : L"NO") +
+                             L" | TotalPplTrims=" + std::to_wstring(g_ppl_ring0_trim_count));
+                }
             }
         }
     }
@@ -1658,6 +1796,9 @@ ResourceCageStatus TickResourceCage(const std::vector<ExcludedEntry>& global_exc
     if (triggerOverheadDrain &&
         g_cage_active_atomic.load(std::memory_order_acquire) &&
         g_cage_generation.load(std::memory_order_acquire) == myGen) {
+        if (protectMasterExcl) {
+            GuardExcludedWorkingSetsForCage(activeMasterExclPids, sysStats.phys_total);
+        }
         MemoryStats preDrain = QueryMemoryStats();
         bool didMod     = false;
         bool didComp    = false;
